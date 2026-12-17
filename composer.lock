@@ -68,16 +68,16 @@
         },
         {
             "name": "daniel-jorg-schuppelius/php-api-toolkit",
-            "version": "v2.12.0.1",
+            "version": "v2.13.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/Daniel-Jorg-Schuppelius/php-api-toolkit.git",
-                "reference": "0a16aec51b5225e6df0945f9620c0410b89dd151"
+                "reference": "aed6ee16554c5469688939858d6dd84b2e8c60f5"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/Daniel-Jorg-Schuppelius/php-api-toolkit/zipball/0a16aec51b5225e6df0945f9620c0410b89dd151",
-                "reference": "0a16aec51b5225e6df0945f9620c0410b89dd151",
+                "url": "https://api.github.com/repos/Daniel-Jorg-Schuppelius/php-api-toolkit/zipball/aed6ee16554c5469688939858d6dd84b2e8c60f5",
+                "reference": "aed6ee16554c5469688939858d6dd84b2e8c60f5",
                 "shasum": ""
             },
             "require": {
@@ -112,9 +112,9 @@
             "description": "Reused codes for my api php sdks",
             "support": {
                 "issues": "https://github.com/Daniel-Jorg-Schuppelius/php-api-toolkit/issues",
-                "source": "https://github.com/Daniel-Jorg-Schuppelius/php-api-toolkit/tree/v2.12.0.1"
+                "source": "https://github.com/Daniel-Jorg-Schuppelius/php-api-toolkit/tree/v2.13.0"
             },
-            "time": "2026-12-07T19:52:33+00:00"
+            "time": "2026-12-17T14:01:18+00:00"
         },
         {
             "name": "dschuppelius/php-common-toolkit",
