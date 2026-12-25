@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Tests\Providers;
 
 use GuzzleHttp\Psr7\Response;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Tests\Support\RecordsHttp;
 use TranslationToolkit\Entities\{GlossaryEntry, TranslateOptions};
@@ -171,5 +172,66 @@ final class LibreTranslateProviderTest extends TestCase {
         $this->assertSame(['Hello', 'World'], $this->bodyAt(0)['q']);
         $this->assertSame('Hallo', $results[0]->text);
         $this->assertSame('Welt', $results[1]->text);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function insecureRemoteUrls(): iterable {
+        yield 'öffentlicher Name' => ['http://lt.example.com:5000'];
+        yield 'Großschreibung' => ['HTTP://LT.Example.COM'];
+        yield 'abschließender Punkt' => ['http://lt.example.com./'];
+        yield 'öffentliche IPv4' => ['http://8.8.8.8:5000'];
+        yield 'öffentliche IPv6' => ['http://[2a00:1450:4001:82a::200e]:5000'];
+        yield 'localhost nur als Teil des Namens' => ['http://localhost.example.com'];
+    }
+
+    /**
+     * Texte und Schlüssel gehen nicht im Klartext an einen fremden Host - es darf gar
+     * keine Anfrage hinausgehen.
+     */
+    #[DataProvider('insecureRemoteUrls')]
+    public function test_plain_http_to_a_remote_host_is_refused(string $url): void {
+        $provider = new LibreTranslateProvider($url, 'secret', null, $this->mockClient([$this->jsonResponse(['translatedText' => ['Hallo']])]));
+
+        try {
+            $provider->translate('Hello', 'de');
+            $this->fail('Erwartet: TranslationException');
+        } catch (TranslationException $e) {
+            $this->assertStringContainsString('ohne TLS', $e->getMessage());
+            $this->assertStringNotContainsString('secret', $e->getMessage());
+        }
+        $this->assertCount(0, $this->history);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function acceptedUrls(): iterable {
+        yield 'TLS' => ['https://lt.example.com'];
+        yield 'localhost' => ['http://localhost:5000'];
+        yield 'IPv4-Loopback' => ['http://127.0.0.1:5000'];
+        yield 'IPv6-Loopback' => ['http://[::1]:5000'];
+        yield 'privates Netz' => ['http://192.168.10.5:5000'];
+        yield 'Container' => ['http://libretranslate:5000'];
+        yield 'interner Name' => ['http://libre.intern:5000'];
+    }
+
+    #[DataProvider('acceptedUrls')]
+    public function test_tls_and_own_network_are_accepted(string $url): void {
+        $provider = new LibreTranslateProvider($url, 'secret', null, $this->mockClient([$this->jsonResponse(['translatedText' => ['Hallo']])]));
+
+        $this->assertSame('Hallo', $provider->translate('Hello', 'de')->text);
+    }
+
+    public function test_plain_http_can_be_allowed_explicitly(): void {
+        $client = $this->mockClient([$this->jsonResponse(['translatedText' => ['Hallo']])]);
+        $provider = new LibreTranslateProvider('http://lt.example.com', null, null, $client, allowInsecureHttp: true);
+
+        $this->assertSame('Hallo', $provider->translate('Hello', 'de')->text);
+    }
+
+    public function test_address_changed_later_is_checked_too(): void {
+        $provider = $this->createProvider([$this->jsonResponse([])]);
+        $provider->setBaseUrl('http://lt.example.com');
+
+        $this->expectException(TranslationException::class);
+        $provider->preflight();
     }
 }

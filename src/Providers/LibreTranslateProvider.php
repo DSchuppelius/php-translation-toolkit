@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace TranslationToolkit\Providers;
 
 use GuzzleHttp\Client as HttpClient;
+use Psr\Http\Message\ResponseInterface;
 use Psr\Log\LoggerInterface;
 use TranslationToolkit\Entities\{GlossaryEntry, TranslateOptions, TranslationResult};
 use TranslationToolkit\Enums\TextFormat;
@@ -27,11 +28,17 @@ use TranslationToolkit\Exceptions\TranslationException;
  *
  * Der API-Key ist optional (öffentliche Instanzen ohne Schlüssel), weshalb
  * dieser Provider — anders als DeepL/Azure — immer als verfügbar gilt.
+ *
+ * Texte und Schlüssel stehen im Anfragekörper. Unverschlüsseltes HTTP ist deshalb
+ * nur zu localhost und ins eigene Netz erlaubt, sonst verlangt der Provider https.
  */
 class LibreTranslateProvider extends AbstractHttpTranslationProvider {
     public const NAME = 'libretranslate';
 
     private const DEFAULT_BASE_URL = 'http://localhost:5000';
+
+    /** Endungen, die nur ein eigenes Netz auflöst (nicht öffentlich vergeben). */
+    private const PRIVATE_NETWORK_SUFFIXES = ['.localhost', '.local', '.internal', '.intern', '.lan', '.home', '.home.arpa', '.corp'];
 
     /** Maskierungs-Token: bewusst ohne Sonderzeichen, damit MT sie nicht zerlegt. */
     private const TOKEN_FORMAT = 'XLTTERM%dX';
@@ -39,12 +46,17 @@ class LibreTranslateProvider extends AbstractHttpTranslationProvider {
     /** @var list<string>|null Lazy von /languages geholt */
     private ?array $targetLanguages = null;
 
+    /**
+     * @param bool $allowInsecureHttp Unverschlüsseltes HTTP auch zu Hosts zulassen, die nicht als eigenes Netz
+     *                                erkennbar sind (öffentlich klingender Name, der auf eine interne Adresse zeigt)
+     */
     public function __construct(
         ?string $baseUrl = null,
         #[\SensitiveParameter]
         private readonly ?string $apiKey = null,
         ?LoggerInterface $logger = null,
         ?HttpClient $httpClient = null,
+        private readonly bool $allowInsecureHttp = false,
     ) {
         parent::__construct(rtrim($baseUrl ?: self::DEFAULT_BASE_URL, '/'), $logger, false, $httpClient);
     }
@@ -62,6 +74,44 @@ class LibreTranslateProvider extends AbstractHttpTranslationProvider {
     }
 
     public function supportsGlossary(): bool {
+        return true;
+    }
+
+    /**
+     * Prüft vor jeder Anfrage, denn die Adresse lässt sich nachträglich setzen (setBaseUrl()).
+     */
+    protected function send(string $method, string $path, array $options = []): ResponseInterface {
+        if (!$this->allowInsecureHttp && self::isInsecureRemoteUrl($this->getBaseUrl())) {
+            throw new TranslationException('LibreTranslate-Adresse ohne TLS: Texte und API-Key gingen unverschlüsselt an einen fremden Host — https verwenden');
+        }
+
+        return parent::send($method, $path, $options);
+    }
+
+    /**
+     * Ob die Adresse unverschlüsselt aus dem eigenen Netz hinausführt. Zum eigenen Netz zählen
+     * localhost, private und reservierte IP-Adressen, Namen ohne Punkt (Container, Rechnername)
+     * und nicht öffentlich vergebene Endungen. Der Name wird nicht aufgelöst.
+     */
+    private static function isInsecureRemoteUrl(string $url): bool {
+        if (strtolower((string) parse_url($url, PHP_URL_SCHEME)) !== 'http') {
+            return false;
+        }
+
+        $host = strtolower(trim((string) parse_url($url, PHP_URL_HOST), '[].'));
+        if (filter_var($host, FILTER_VALIDATE_IP) !== false) {
+            return filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+        }
+        if (!str_contains($host, '.')) {
+            return false;
+        }
+
+        foreach (self::PRIVATE_NETWORK_SUFFIXES as $suffix) {
+            if (str_ends_with($host, $suffix)) {
+                return false;
+            }
+        }
+
         return true;
     }
 
