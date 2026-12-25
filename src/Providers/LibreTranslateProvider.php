@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace TranslationToolkit\Providers;
 
+use CommonToolkit\Helper\Data\IPHelper;
 use GuzzleHttp\Client as HttpClient;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Log\LoggerInterface;
@@ -99,8 +100,8 @@ class LibreTranslateProvider extends AbstractHttpTranslationProvider {
         }
 
         $host = strtolower(trim((string) parse_url($url, PHP_URL_HOST), '[].'));
-        if (filter_var($host, FILTER_VALIDATE_IP) !== false) {
-            return filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+        if (IPHelper::isValidIP($host)) {
+            return IPHelper::isPublicIP($host);
         }
         if (!str_contains($host, '.')) {
             return false;
