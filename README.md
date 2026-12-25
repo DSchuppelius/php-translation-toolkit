@@ -70,6 +70,12 @@ $service = new TranslationService($provider, defaultOptions: new TranslateOption
 $provider = new CompositeProvider(new LibreTranslateProvider($url), new DeepLProvider($key));
 ```
 
+LibreTranslate über unverschlüsseltes `http` ist nur zu localhost und ins eigene
+Netz erlaubt (private IP-Adressen, Namen ohne Punkt, Endungen wie `.internal`
+oder `.lan`); jede andere Adresse braucht `https`, sonst wirft der Provider eine
+`TranslationException`, bevor etwas gesendet wird. Zeigt ein öffentlich klingender
+Name auf eine interne Adresse, erlaubt `allowInsecureHttp: true` die Ausnahme.
+
 Der DeepL-Glossar-Sync läuft nur bei geänderten Einträgen (Fingerprint im
 `GlossaryIdStoreInterface` — persistente Stores vermeiden so auch über
 Prozessgrenzen unnötige Requests und Glossar-Neuanlagen).
