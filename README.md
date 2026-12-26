@@ -194,4 +194,4 @@ composer qa          # alles
 
 ## Versionen
 
-Veröffentlichungen hängen als Git-Tags (`git tag --sort=-v:refname`, zuletzt v0.6.1). Eine eigene Änderungsdatei gibt es nicht — maßgeblich sind Tags und Commit-Historie.
+Veröffentlichungen hängen als Git-Tags (`git tag --sort=-v:refname`). Eine eigene Änderungsdatei gibt es nicht — maßgeblich sind Tags und Commit-Historie.
