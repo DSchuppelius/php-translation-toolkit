@@ -13,11 +13,13 @@ declare(strict_types=1);
 namespace TranslationToolkit\Providers;
 
 use APIToolkit\API\Authentication\ApiKeyAuthentication;
+use CommonToolkit\Helper\Data\StringHelper;
 use GuzzleHttp\Client as HttpClient;
 use Psr\Log\LoggerInterface;
 use TranslationToolkit\Entities\{GlossaryEntry, TranslateOptions, TranslationResult};
 use TranslationToolkit\Enums\TextFormat;
 use TranslationToolkit\Exceptions\TranslationException;
+use TranslationToolkit\Helper\GlossaryMatcher;
 
 /**
  * Azure Translator (REST v3.0): `POST /translate` mit
@@ -26,8 +28,9 @@ use TranslationToolkit\Exceptions\TranslationException;
  *
  * Terminologie wird deterministisch je Request über Dynamic-Dictionary-Markup
  * erzwungen (`<mstrans:dictionary translation="…">Begriff</mstrans:dictionary>`);
- * ein Glossar-Sync entfällt. Das Markup verlangt `textType=html`, weshalb bei
- * gesetztem Glossar automatisch auf HTML umgeschaltet wird.
+ * ein Glossar-Sync entfällt. Mit gesetztem Glossar geht die Anfrage als
+ * `textType=html` hinaus; Klartext wird dafür kodiert und die Antwort samt
+ * Umbrüchen und Leerzeichen zurückgewandelt.
  */
 class AzureTranslatorProvider extends AbstractHttpTranslationProvider {
     public const NAME = 'azure_translator';
@@ -37,6 +40,14 @@ class AzureTranslatorProvider extends AbstractHttpTranslationProvider {
 
     /** Maximale Textanzahl pro /translate-Request laut Azure-API */
     private const MAX_BATCH_SIZE = 100;
+
+    /**
+     * Leerraum, der in HTML verloren ginge: am Rand und um Umbrüche und Tabulatoren. Er reist als
+     * `<br/>` und wird danach aus dem Original eingesetzt.
+     */
+    private const LAYOUT_SPACE = '/(?<!\s)(?:^\s+|\s*[\r\n\t\f]\s*|\s+\z)/u';
+
+    private const NO_BREAK_SPACE = "\u{00A0}";
 
     /** @var list<string>|null Lazy von /languages geholt */
     private ?array $targetLanguages = null;
@@ -105,13 +116,19 @@ class AzureTranslatorProvider extends AbstractHttpTranslationProvider {
 
         $options ??= new TranslateOptions;
         $entries = $options->glossaryEntries();
-        $path = $this->translatePath($targetLang, $sourceLang, $options->format === TextFormat::Html || $entries !== []);
+        $matcher = new GlossaryMatcher($entries);
+        $html = $options->format === TextFormat::Html;
+        $path = $this->translatePath($targetLang, $sourceLang, $html || $entries !== []);
 
         $results = [];
         foreach (array_chunk($texts, self::MAX_BATCH_SIZE) as $chunk) {
 
             $body = array_map(
-                static fn (string $text): array => ['Text' => self::applyDynamicDictionary($text, $entries)],
+                static fn (string $text): array => ['Text' => match (true) {
+                    $entries === [] => $text,
+                    $html => $matcher->replaceInHtml($text, self::dictionaryTag(...)),
+                    default => self::plainTextToHtml($text, $matcher),
+                }],
                 $chunk
             );
 
@@ -134,7 +151,7 @@ class AzureTranslatorProvider extends AbstractHttpTranslationProvider {
                 $detected = $element['detectedLanguage']['language'] ?? null;
 
                 $results[] = new TranslationResult(
-                    text: $translated,
+                    text: $entries === [] || $html ? $translated : self::htmlToPlainText($translated, $text),
                     sourceText: $text,
                     targetLang: strtolower($targetLang),
                     detectedSourceLang: is_string($detected) && $detected !== '' ? strtolower($detected) : null,
@@ -190,28 +207,44 @@ class AzureTranslatorProvider extends AbstractHttpTranslationProvider {
     }
 
     /**
-     * Glossarbegriffe in Dictionary-Markup einfassen. Der Quellbegriff bleibt
-     * im Text stehen — Azure ersetzt ihn durch die vorgegebene Übersetzung.
-     *
-     * @param list<GlossaryEntry> $entries
+     * Fundstelle in Dictionary-Markup einfassen. Sie bleibt im Text stehen — Azure ersetzt sie
+     * durch die vorgegebene Übersetzung.
      */
-    private static function applyDynamicDictionary(string $text, array $entries): string {
-        foreach ($entries as $entry) {
-            $replaced = preg_replace(
-                '/' . preg_quote($entry->term, '/') . '/iu',
-                sprintf(
-                    '<mstrans:dictionary translation="%s">%s</mstrans:dictionary>',
-                    htmlspecialchars($entry->translation, ENT_QUOTES),
-                    $entry->term
-                ),
-                $text
-            );
-            if ($replaced !== null) {
-                $text = $replaced;
-            }
+    private static function dictionaryTag(string $found, GlossaryEntry $entry): string {
+        return sprintf(
+            '<mstrans:dictionary translation="%s">%s</mstrans:dictionary>',
+            htmlspecialchars($entry->translation, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'),
+            GlossaryMatcher::escape($found)
+        );
+    }
+
+    /** Klartext als HTML mit eingefassten Begriffen; Gegenstück ist {@see self::htmlToPlainText()}. */
+    private static function plainTextToHtml(string $text, GlossaryMatcher $matcher): string {
+        $matcher = $matcher->narrowedTo($text);
+        // HTML zieht mehrere Leerzeichen zu einem zusammen
+        $encode = static fn (string $part): string => preg_replace('/(?<= ) /', self::NO_BREAK_SPACE, GlossaryMatcher::escape($part)) ?? $part;
+
+        return implode('<br/>', array_map(
+            static fn (string $line): string => $matcher->replaceInText($line, self::dictionaryTag(...), $encode),
+            preg_split(self::LAYOUT_SPACE, $text) ?: [$text]
+        ));
+    }
+
+    private static function htmlToPlainText(string $html, string $source): string {
+        $lines = array_map(StringHelper::htmlEntitiesToText(...), preg_split('~(?<!\s)\s*<br\s*/?>\s*~iu', $html) ?: [$html]);
+        preg_match_all(self::LAYOUT_SPACE, $source, $matches);
+        // Bei abweichender Zahl der Umbrüche ist die Zuordnung zum Original offen
+        $gaps = count($matches[0]) === count($lines) - 1 ? $matches[0] : array_fill(0, count($lines) - 1, "\n");
+
+        $text = (string) array_shift($lines);
+        foreach ($lines as $i => $line) {
+            $text .= $gaps[$i] . $line;
         }
 
-        return $text;
+        // Geschützte Leerzeichen stammen nur dann sicher aus plainTextToHtml(), wenn das Original keine hatte
+        return str_contains($source, '  ') && !str_contains($source, self::NO_BREAK_SPACE)
+            ? str_replace(self::NO_BREAK_SPACE, ' ', $text)
+            : $text;
     }
 
     private function assertAvailable(): void {

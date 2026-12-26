@@ -52,4 +52,24 @@ final class TranslateOptionsTest extends TestCase {
         $this->assertSame($a->fingerprint(), $b->fingerprint(), 'Leere Einträge ändern das Ergebnis nicht');
         $this->assertNotSame($a->fingerprint(), $c->fingerprint());
     }
+
+    public function test_the_first_entry_of_a_term_wins(): void {
+        $options = new TranslateOptions(glossary: [
+            new GlossaryEntry('Rechnung', ''),
+            new GlossaryEntry('Rechnung', 'invoice'),
+            new GlossaryEntry(' Rechnung ', 'bill'),
+            new GlossaryEntry('5', 'five'),
+        ]);
+
+        $this->assertSame([
+            ['term' => 'Rechnung', 'translation' => 'invoice'],
+            ['term' => '5', 'translation' => 'five'],
+        ], array_map(static fn (GlossaryEntry $e): array => $e->toArray(), $options->glossaryEntries()));
+    }
+
+    public function test_entries_without_a_term_are_dropped(): void {
+        $options = new TranslateOptions(glossary: [new GlossaryEntry('', 'x'), new GlossaryEntry(" \t", 'y')]);
+
+        $this->assertSame([], $options->glossaryEntries());
+    }
 }

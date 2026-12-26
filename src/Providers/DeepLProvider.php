@@ -14,6 +14,7 @@ namespace TranslationToolkit\Providers;
 
 use APIToolkit\API\Authentication\ApiKeyAuthentication;
 use APIToolkit\Exceptions\ApiException;
+use CommonToolkit\Helper\Data\StringHelper;
 use GuzzleHttp\Client as HttpClient;
 use Psr\Log\LoggerInterface;
 use TranslationToolkit\Contracts\Interfaces\GlossaryIdStoreInterface;
@@ -45,6 +46,8 @@ class DeepLProvider extends AbstractHttpTranslationProvider {
 
     /** DeepL-Kontingent erschöpft (nicht-standardisierter Statuscode) */
     private const HTTP_QUOTA_EXCEEDED = 456;
+
+    private const HTTP_NOT_FOUND = 404;
 
     /** Maximale Textanzahl pro /v2/translate-Request laut DeepL-API */
     private const MAX_BATCH_SIZE = 50;
@@ -129,6 +132,7 @@ class DeepLProvider extends AbstractHttpTranslationProvider {
 
         $options ??= new TranslateOptions;
         $glossaryId = $this->syncGlossary($sourceLang, $targetLang, $options);
+        $resynced = false;
 
         $results = [];
         foreach (array_chunk($texts, self::MAX_BATCH_SIZE) as $chunk) {
@@ -150,8 +154,20 @@ class DeepLProvider extends AbstractHttpTranslationProvider {
                 $payload['glossary_id'] = $glossaryId;
             }
 
-            $data = $this->decodeJsonResponse($this->send('POST', '/v2/translate', ['json' => $payload]));
+            try {
+                $response = $this->send('POST', '/v2/translate', ['json' => $payload]);
+            } catch (TranslationException $e) {
+                // Das gemerkte Glossar ist gelöscht oder gehört zu einem anderen Konto. Der Abgleich
+                // prüft das am Glossar selbst; ein 404 aus anderem Grund legt so kein neues an.
+                if ($e->getCode() !== self::HTTP_NOT_FOUND || $glossaryId === null || $resynced) {
+                    throw $e;
+                }
+                $resynced = true;
+                $glossaryId = $this->syncGlossary($sourceLang, $targetLang, $options, force: true);
+                $response = $this->send('POST', '/v2/translate', ['json' => ['glossary_id' => $glossaryId] + $payload]);
+            }
 
+            $data = $this->decodeJsonResponse($response);
             $translations = $data['translations'] ?? null;
             if (!is_array($translations) || count($translations) !== count($chunk)) {
                 throw new TranslationException('Unerwartete DeepL-Antwort: Anzahl der Übersetzungen passt nicht zur Anfrage');
@@ -200,11 +216,12 @@ class DeepLProvider extends AbstractHttpTranslationProvider {
     /**
      * Idempotenter Glossar-Sync (v3, multilingual): das Dictionary des
      * Sprachpaars wird voll ersetzt; ist das gemerkte Glossar remote
-     * verschwunden, wird ein neues angelegt und die ID im Store abgelegt.
+     * verschwunden (404), wird ein neues angelegt und die ID im Store abgelegt.
      *
+     * @param bool $force auch bei unverändertem Fingerprint abgleichen
      * @return string|null Glossar-ID oder null, wenn kein Glossar greift
      */
-    private function syncGlossary(?string $sourceLang, string $targetLang, TranslateOptions $options): ?string {
+    private function syncGlossary(?string $sourceLang, string $targetLang, TranslateOptions $options, bool $force = false): ?string {
         $entries = $options->glossaryEntries();
         if ($entries === [] || $sourceLang === null || $sourceLang === '') {
             return null;
@@ -217,7 +234,7 @@ class DeepLProvider extends AbstractHttpTranslationProvider {
         // Übersetzung einen PUT; der Fingerprint überlebt in persistenten
         // Stores auch Prozessgrenzen)
         $glossaryId = $this->glossaryIdStore->get();
-        if ($glossaryId !== null && $glossaryId !== '' && $this->glossaryIdStore->getSyncedFingerprint() === $fingerprint) {
+        if (!$force && $glossaryId !== null && $glossaryId !== '' && $this->glossaryIdStore->getSyncedFingerprint() === $fingerprint) {
             return $glossaryId;
         }
 
@@ -234,8 +251,12 @@ class DeepLProvider extends AbstractHttpTranslationProvider {
                 $this->glossaryIdStore->setSyncedFingerprint($fingerprint);
 
                 return $glossaryId;
-            } catch (TranslationException) {
-                // Glossar remote verschwunden oder nicht erreichbar -> Neuanlage.
+            } catch (TranslationException $e) {
+                // Nur ein verschwundenes Glossar wird neu angelegt. Nach einer Störung oder einem
+                // Rechtefehler bliebe das alte verwaist im Konto liegen.
+                if ($e->getCode() !== self::HTTP_NOT_FOUND) {
+                    throw $e;
+                }
             }
         }
 
@@ -255,20 +276,19 @@ class DeepLProvider extends AbstractHttpTranslationProvider {
     }
 
     /**
-     * TSV-Zeilen „Begriff<TAB>Übersetzung"; Tabs/Zeilenumbrüche in den Werten
-     * würden das Format sprengen und werden zu Leerzeichen.
+     * TSV-Zeilen „Begriff<TAB>Übersetzung". DeepL lehnt Umbrüche, Tabulatoren und Leerraum am Rand
+     * ab, ebenso einen Begriff, der danach zweimal vorkommt; es gilt der erste.
      *
      * @param list<GlossaryEntry> $entries
      */
     private static function toTsv(array $entries): string {
-        return implode("\n", array_map(
-            static fn (GlossaryEntry $e): string => self::flatten($e->term) . "\t" . self::flatten($e->translation),
-            $entries
-        ));
-    }
+        $lines = [];
+        foreach ($entries as $entry) {
+            $term = StringHelper::normalizeWhitespace($entry->term, true);
+            $lines[$term] ??= $term . "\t" . StringHelper::normalizeWhitespace($entry->translation, true);
+        }
 
-    private static function flatten(string $value): string {
-        return str_replace(["\t", "\r\n", "\n", "\r"], ' ', $value);
+        return implode("\n", $lines);
     }
 
     private function assertAvailable(): void {

@@ -26,7 +26,7 @@ trait RecordsHttp {
     private \ArrayObject $history;
 
     /**
-     * @param list<Response> $responses
+     * @param list<Response|\Closure(RequestInterface): Response> $responses
      */
     private function mockClient(array $responses): HttpClient {
         $history = new \ArrayObject;
@@ -35,6 +35,17 @@ trait RecordsHttp {
         $stack->push(Middleware::history($history));
 
         return new HttpClient(['handler' => $stack]);
+    }
+
+    /**
+     * Client, dessen Antwort sich aus dem Request-Körper ergibt (Dienst, der den Text zurückgibt).
+     *
+     * @param \Closure(array<array-key, mixed>): array<array-key, mixed> $respond
+     */
+    private function respondingClient(\Closure $respond): HttpClient {
+        return $this->mockClient([
+            fn (RequestInterface $request): Response => $this->jsonResponse($respond((array) json_decode((string) $request->getBody(), true))),
+        ]);
     }
 
     /**

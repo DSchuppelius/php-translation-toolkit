@@ -12,7 +12,7 @@ declare(strict_types=1);
 
 namespace TranslationToolkit\Entities;
 
-use CommonToolkit\Helper\Data\JsonHelper;
+use CommonToolkit\Helper\Data\{JsonHelper, StringHelper};
 use TranslationToolkit\Enums\{Formality, TextFormat};
 
 /**
@@ -32,15 +32,23 @@ final class TranslateOptions {
     ) {}
 
     /**
-     * Wirksame Glossareinträge: nur solche mit nicht-leerer Zielübersetzung.
+     * Wirksame Glossareinträge: Begriff und Zielübersetzung ohne Leerraum am Rand, beide nicht
+     * leer. Je Begriff gilt der erste Eintrag, die Reihenfolge des Aufrufers ist der Vorrang.
+     * „Arm" und „arm" sind zwei Begriffe.
      *
      * @return list<GlossaryEntry>
      */
     public function glossaryEntries(): array {
-        return array_values(array_filter(
-            $this->glossary,
-            static fn (GlossaryEntry $e): bool => trim($e->translation) !== ''
-        ));
+        $entries = [];
+        foreach ($this->glossary as $entry) {
+            $term = StringHelper::trimToNull($entry->term);
+            $translation = StringHelper::trimToNull($entry->translation);
+            if ($term !== null && $translation !== null) {
+                $entries[$term] ??= new GlossaryEntry($term, $translation);
+            }
+        }
+
+        return array_values($entries);
     }
 
     public function hasGlossary(): bool {

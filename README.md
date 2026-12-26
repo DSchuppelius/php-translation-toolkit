@@ -80,6 +80,12 @@ Der DeepL-Glossar-Sync läuft nur bei geänderten Einträgen (Fingerprint im
 `GlossaryIdStoreInterface` — persistente Stores vermeiden so auch über
 Prozessgrenzen unnötige Requests und Glossar-Neuanlagen).
 
+Ein neues Glossar entsteht nur, wenn noch keine ID gemerkt ist oder DeepL das
+gemerkte mit 404 als unbekannt meldet (gelöscht, anderes Konto). Meldet erst die
+Übersetzung den 404, gleicht der Provider das Glossar einmal ab und wiederholt
+die Anfrage. Jeder andere Fehler beim Abgleich (403, 429, 5xx) kommt als
+`TranslationException` beim Aufrufer an; übersetzt wird dann nicht.
+
 `TranslationService::needsTranslation()` bildet die v1-Heuristik ab
 (nicht-lateinische Zeichen und Mindestlänge), `cacheHash()` den
 ADR-0010-Cache-Schlüssel `SHA-256(text|source|target|provider)`.
@@ -110,8 +116,14 @@ mit `deterministicTerminology` die **tatsächliche** Wirkung je Aufruf:
 | Provider | Mechanik | Voraussetzung |
 | --- | --- | --- |
 | DeepL | natives multilinguales v3-Glossar, Dictionary je Sprachpaar wird idempotent voll ersetzt | **explizite Quellsprache** — ohne `sourceLang` bleibt das Glossar ungenutzt |
-| Azure Translator | `<mstrans:dictionary translation="…">Begriff</mstrans:dictionary>` je Request | schaltet automatisch auf `textType=html` |
-| LibreTranslate | Token-Maskierung vor/nach dem Aufruf | Begriff muss im Text vorkommen |
+| Azure Translator | `<mstrans:dictionary translation="…">Begriff</mstrans:dictionary>` je Request | schaltet automatisch auf `textType=html`; Klartext wird dafür kodiert und kommt als Klartext mit seinen Umbrüchen und Leerzeichen zurück |
+| LibreTranslate | Token-Maskierung vor/nach dem Aufruf | Begriff muss im Text vorkommen, und alle Token müssen zurückkommen — sonst ist `deterministicTerminology` `false` |
+
+Für alle Provider gilt: Leerraum am Rand zählt nicht, leere Einträge entfallen,
+und steht ein Begriff mehrfach im Glossar, gilt der **erste** Eintrag. Azure und
+LibreTranslate suchen die Begriffe im Text selbst: ganze Wörter ohne
+Groß-/Kleinschreibung („Art" trifft nicht „Artikel"), der längste Begriff zuerst.
+In HTML zählt nur der Text, nie Tags, Attribute, Skripte oder Kommentare.
 
 Nicht-Default-Optionen gehen in den Cache-Schlüssel ein; bei Defaults bleibt er
 identisch zu Einträgen ohne Optionen (bestehende Caches behalten ihre Treffer).

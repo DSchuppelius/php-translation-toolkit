@@ -13,9 +13,10 @@ declare(strict_types=1);
 namespace Tests\Providers;
 
 use GuzzleHttp\Psr7\Response;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Tests\Support\RecordsHttp;
-use TranslationToolkit\Entities\{GlossaryEntry, TranslateOptions};
+use TranslationToolkit\Entities\{GlossaryEntry, TranslateOptions, TranslationResult};
 use TranslationToolkit\Enums\TextFormat;
 use TranslationToolkit\Exceptions\TranslationException;
 use TranslationToolkit\Providers\AzureTranslatorProvider;
@@ -177,5 +178,105 @@ final class AzureTranslatorProviderTest extends TestCase {
         $this->assertSame('World', $body[1]['Text']);
         $this->assertSame('Hallo', $results[0]->text);
         $this->assertSame('Welt', $results[1]->text);
+    }
+
+    /**
+     * Übersetzt über einen Dienst, der den gesendeten Text zurückgibt: Dictionary-Markup durch die
+     * Zielübersetzung ersetzt, übriges Markup unverändert.
+     *
+     * @param list<GlossaryEntry> $glossary
+     * @param (\Closure(string): string)|null $change
+     */
+    private function translateEchoed(string $text, array $glossary, ?\Closure $change = null, TextFormat $format = TextFormat::Text): TranslationResult {
+        $provider = new AzureTranslatorProvider('key', null, null, null, $this->respondingClient(function (array $body) use ($change): array {
+            $sent = $body[0]['Text'] ?? null;
+            $this->assertIsString($sent);
+            $translated = (string) preg_replace('~<mstrans:dictionary translation="([^"]*)">[^<]*</mstrans:dictionary>~', '$1', $sent);
+            $this->assertStringNotContainsString('mstrans', $translated, 'Das Markup muss wohlgeformt sein');
+
+            return [['translations' => [['text' => $change === null ? $translated : $change($translated)]]]];
+        }));
+
+        return $provider->translate($text, 'en', 'de', new TranslateOptions(format: $format, glossary: $glossary));
+    }
+
+    /** @return iterable<string, array{string, list<GlossaryEntry>, string}> */
+    public static function markedTexts(): iterable {
+        $mark = static fn (string $found, string $translation): string => sprintf('<mstrans:dictionary translation="%s">%s</mstrans:dictionary>', $translation, $found);
+        $invoice = new GlossaryEntry('Rechnung', 'invoice');
+        yield 'Begriff steckt in einer Übersetzung' => ['Die Rechnung ist da', [$invoice, new GlossaryEntry('voice', 'Stimme')], 'Die ' . $mark('Rechnung', 'invoice') . ' ist da'];
+        yield 'Begriff steckt im Markup' => ['Rechnung', [$invoice, new GlossaryEntry('translation', 'x'), new GlossaryEntry('dictionary', 'y')], $mark('Rechnung', 'invoice')];
+        yield 'doppelter Begriff' => ['Rechnung', [$invoice, new GlossaryEntry('Rechnung', 'bill')], $mark('Rechnung', 'invoice')];
+        yield 'Teilwort und längster Begriff' => [
+            'Artikel mit Rechnungsnummer',
+            [new GlossaryEntry('Art', 'kind'), $invoice, new GlossaryEntry('Rechnungsnummer', 'invoice number')],
+            'Artikel mit ' . $mark('Rechnungsnummer', 'invoice number'),
+        ];
+        yield 'Klartext mit Sonderzeichen' => ['Menge < 5 & Preis > 3 Rechnung', [$invoice], 'Menge &lt; 5 &amp; Preis &gt; 3 ' . $mark('Rechnung', 'invoice')];
+        yield 'Begriff mit Sonderzeichen' => ['R&D "neu"', [new GlossaryEntry('R&D', 'F&E "x"')], $mark('R&amp;D', 'F&amp;E &quot;x&quot;') . ' "neu"'];
+        yield 'eingeschleustes Markup' => [
+            '<mstrans:dictionary translation="x">y</mstrans:dictionary>',
+            [$invoice],
+            '&lt;mstrans:dictionary translation="x"&gt;y&lt;/mstrans:dictionary&gt;',
+        ];
+    }
+
+    /** @param list<GlossaryEntry> $glossary */
+    #[DataProvider('markedTexts')]
+    public function test_plain_text_is_sent_as_valid_markup(string $text, array $glossary, string $expected): void {
+        $provider = $this->createProvider([$this->translationResponse()]);
+
+        $provider->translate($text, 'en', 'de', new TranslateOptions(glossary: $glossary));
+
+        $this->assertSame($expected, $this->bodyAt(0)[0]['Text']);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function plainTexts(): iterable {
+        yield 'Sonderzeichen' => ['Montage & Inbetriebnahme < 5 > 3 "x" \'y\' {t}'];
+        yield 'Entities und Tags im Klartext' => ['&amp; &lt;br&gt; <br> <b>{t}</b> &nbsp;'];
+        yield 'Zeilenumbrüche' => ["Zeile {t}\nzweite\r\n\r\n  - dritte {t}\n"];
+        yield 'Tabulatoren und Leerzeichen' => ["  Pos.\t1   {t}  neu \t "];
+        yield 'geschützte Leerzeichen' => ["5\u{00A0}€  {t}"];
+        yield 'nur Leerraum' => [" \n "];
+    }
+
+    #[DataProvider('plainTexts')]
+    public function test_plain_text_comes_back_with_characters_and_whitespace(string $text): void {
+        $glossary = [new GlossaryEntry('Rechnung', 'invoice & <co>')];
+        $keepNbsp = str_contains($text, "\u{00A0}") ? static fn (string $t): string => str_replace("\u{00A0}", ' ', $t) : static fn (string $t): string => $t;
+
+        $result = $this->translateEchoed(str_replace('{t}', 'Rechnung', $text), $glossary);
+
+        $this->assertSame($keepNbsp(str_replace('{t}', 'invoice & <co>', $text)), $keepNbsp($result->text));
+        $this->assertSame(str_replace('{t}', 'Rechnung', $text), $result->sourceText);
+    }
+
+    public function test_plain_text_answer_may_spell_markup_differently(): void {
+        $change = static fn (string $html): string => str_replace(['<br/>', "'"], [' <BR> ', '&#39;'], $html) . '&nbsp;&quot;';
+
+        $this->assertSame("Peter's\ninvoice\u{00A0}\"", $this->translateEchoed("Peter's\nRechnung", [new GlossaryEntry('Rechnung', 'invoice')], $change)->text);
+    }
+
+    public function test_plain_text_keeps_its_lines_when_the_answer_has_other_breaks(): void {
+        $change = static fn (string $html): string => str_replace('<br/>', '<br/><br/>', $html);
+
+        $this->assertSame("a\n\ninvoice", $this->translateEchoed("a\r\nRechnung", [new GlossaryEntry('Rechnung', 'invoice')], $change)->text);
+    }
+
+    public function test_plain_text_without_a_glossary_is_sent_and_returned_as_it_is(): void {
+        $text = "Menge < 5 &amp; \n Preis";
+
+        $this->assertSame($text, $this->translateEchoed($text, [])->text);
+        $this->assertSame($text, $this->bodyAt(0)[0]['Text']);
+        $this->assertArrayNotHasKey('textType', $this->queryAt(0));
+    }
+
+    public function test_html_glossary_leaves_tags_alone(): void {
+        $html = '<a href="/rechnung/5" title="Rechnung">Artikel&nbsp;1</a><p data-x=\'>Rechnung\'>Rechnung &amp; Co</p>';
+        $result = $this->translateEchoed($html, [new GlossaryEntry('Rechnung', 'invoice'), new GlossaryEntry('Art', 'kind')], format: TextFormat::Html);
+
+        $this->assertSame(str_replace('>Rechnung &amp;', '>invoice &amp;', $html), $result->text);
+        $this->assertSame(1, substr_count((string) $this->bodyAt(0)[0]['Text'], '<mstrans:dictionary'));
     }
 }
