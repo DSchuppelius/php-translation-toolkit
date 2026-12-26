@@ -14,7 +14,7 @@ namespace TranslationToolkit\Entities;
 
 /**
  * Ein zu erzwingender Glossarbegriff: Quellterm -> feste Zielübersetzung.
- * Einträge mit leerer Zielübersetzung werden von den Providern übersprungen
+ * Leere und doppelte Einträge überspringen die Provider
  * ({@see TranslateOptions::glossaryEntries()}).
  */
 final class GlossaryEntry {

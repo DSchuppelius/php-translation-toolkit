@@ -19,13 +19,15 @@ use Psr\Log\LoggerInterface;
 use TranslationToolkit\Entities\{GlossaryEntry, TranslateOptions, TranslationResult};
 use TranslationToolkit\Enums\TextFormat;
 use TranslationToolkit\Exceptions\TranslationException;
+use TranslationToolkit\Helper\GlossaryMatcher;
 
 /**
  * LibreTranslate (selbst gehostet): On-Premise-Übersetzung ohne natives
  * Glossar. Terminologie wird stattdessen über Token-Maskierung erzwungen —
  * Glossarbegriffe werden vor dem Aufruf durch übersetzungsstabile Token
- * ersetzt und danach durch die Zielübersetzung. Dadurch deterministisch,
- * qualitativ aber unter DeepL/Azure (Pivot über Englisch).
+ * ersetzt und danach durch die Zielübersetzung. Verliert der Dienst ein Token,
+ * meldet das Ergebnis `deterministicTerminology === false`. Qualitativ unter
+ * DeepL/Azure (Pivot über Englisch).
  *
  * Der API-Key ist optional (öffentliche Instanzen ohne Schlüssel), weshalb
  * dieser Provider — anders als DeepL/Azure — immer als verfügbar gilt.
@@ -41,8 +43,8 @@ class LibreTranslateProvider extends AbstractHttpTranslationProvider {
     /** Endungen, die nur ein eigenes Netz auflöst (nicht öffentlich vergeben). */
     private const PRIVATE_NETWORK_SUFFIXES = ['.localhost', '.local', '.internal', '.intern', '.lan', '.home', '.home.arpa', '.corp'];
 
-    /** Maskierungs-Token: bewusst ohne Sonderzeichen, damit MT sie nicht zerlegt. */
-    private const TOKEN_FORMAT = 'XLTTERM%dX';
+    /** Anfang der Maskierungs-Token (XLTTERM0X): bewusst ohne Sonderzeichen, damit MT sie nicht zerlegt. */
+    private const TOKEN_PREFIX = 'XLTTERM';
 
     /** @var list<string>|null Lazy von /languages geholt */
     private ?array $targetLanguages = null;
@@ -140,21 +142,22 @@ class LibreTranslateProvider extends AbstractHttpTranslationProvider {
         }
 
         $options ??= new TranslateOptions;
-        $entries = $options->glossaryEntries();
+        $matcher = new GlossaryMatcher($options->glossaryEntries());
+        $html = $options->format === TextFormat::Html;
 
-        // Pro Text maskieren — nur getroffene Begriffe landen in der
-        // jeweiligen Rückersetzungs-Tabelle
         $maskedTexts = [];
-        $tokenTables = [];
+        $prefixes = [];
+        $translations = [];
         foreach ($texts as $i => $text) {
-            [$maskedTexts[$i], $tokenTables[$i]] = self::maskTerms($text, $entries);
+            $prefixes[$i] = self::unusedPrefix($text);
+            [$maskedTexts[$i], $translations[$i]] = self::maskTerms($text, $matcher, $prefixes[$i], $html);
         }
 
         $payload = [
             'q' => $maskedTexts,
             'source' => $sourceLang !== null && $sourceLang !== '' ? strtolower($sourceLang) : 'auto',
             'target' => strtolower($targetLang),
-            'format' => $options->format === TextFormat::Html ? 'html' : 'text',
+            'format' => $html ? 'html' : 'text',
         ];
         if ($this->apiKey !== null && trim($this->apiKey) !== '') {
             $payload['api_key'] = $this->apiKey;
@@ -177,18 +180,18 @@ class LibreTranslateProvider extends AbstractHttpTranslationProvider {
                 throw new TranslationException('Unerwartete LibreTranslate-Antwort: translatedText[' . $i . '] fehlt');
             }
 
-            $tokens = $tokenTables[$i];
+            [$restored, $complete] = self::restoreTerms($translated, $prefixes[$i], $translations[$i]);
             $detected = is_array($detectedLanguages) ? ($detectedLanguages[$i]['language'] ?? null) : null;
 
             $results[] = new TranslationResult(
-                text: strtr($translated, $tokens),
+                text: $restored,
                 sourceText: $text,
                 targetLang: strtolower($targetLang),
                 detectedSourceLang: is_string($detected) && $detected !== '' ? strtolower($detected) : null,
                 provider: self::NAME,
                 charCount: mb_strlen($text),
                 fromCache: false,
-                deterministicTerminology: $tokens !== [],
+                deterministicTerminology: $translations[$i] !== [] && $complete,
             );
         }
 
@@ -219,24 +222,53 @@ class LibreTranslateProvider extends AbstractHttpTranslationProvider {
     }
 
     /**
-     * Glossarbegriffe durch übersetzungsstabile Token ersetzen. Nur tatsächlich
-     * getroffene Begriffe landen in der Rückersetzungs-Tabelle.
-     *
-     * @param list<GlossaryEntry> $entries
-     * @return array{0: string, 1: array<string, string>} [maskierter Text, Token -> Zielübersetzung]
+     * Token-Anfang, der im Text nicht vorkommt — sonst würde bei der Rückersetzung auch Text des
+     * Nutzers zu einem Glossarbegriff.
      */
-    private static function maskTerms(string $text, array $entries): array {
-        $tokens = [];
-        foreach ($entries as $i => $entry) {
-            $token = sprintf(self::TOKEN_FORMAT, $i);
-            $count = 0;
-            $masked = preg_replace('/' . preg_quote($entry->term, '/') . '/iu', $token, $text, -1, $count);
-            if ($masked !== null && $count > 0) {
-                $text = $masked;
-                $tokens[$token] = $entry->translation;
-            }
+    private static function unusedPrefix(string $text): string {
+        $prefix = self::TOKEN_PREFIX;
+        while (stripos($text, $prefix) !== false) {
+            $prefix .= 'Q';
         }
 
-        return [$text, $tokens];
+        return $prefix;
+    }
+
+    /**
+     * Glossarbegriffe durch Token ersetzen. Jede Fundstelle bekommt ihre eigene Nummer, damit
+     * nach der Übersetzung feststeht, ob alle zurückkamen.
+     *
+     * @return array{0: string, 1: list<string>} [maskierter Text, Zielübersetzung je Token-Nummer]
+     */
+    private static function maskTerms(string $text, GlossaryMatcher $matcher, string $prefix, bool $html): array {
+        $translations = [];
+        $mark = static function (string $found, GlossaryEntry $entry) use (&$translations, $prefix, $html): string {
+            $token = $prefix . count($translations) . 'X';
+            $translations[] = $html ? GlossaryMatcher::escape($entry->translation) : $entry->translation;
+
+            return $token;
+        };
+        $masked = $html ? $matcher->replaceInHtml($text, $mark) : $matcher->replaceInText($text, $mark);
+
+        return [$masked, $translations];
+    }
+
+    /**
+     * Token durch die Zielübersetzungen ersetzen, auch wenn der Dienst sie klein geschrieben oder
+     * mit Leerzeichen zerlegt hat.
+     *
+     * @param list<string> $translations
+     * @return array{0: string, 1: bool} [Text, kamen alle Token zurück?]
+     */
+    private static function restoreTerms(string $text, string $prefix, array $translations): array {
+        $missing = $translations;
+        $restored = preg_replace_callback("/{$prefix}\\s?(\\d+)\\s?X/iu", static function (array $match) use (&$missing, $translations): string {
+            $number = (int) $match[1];
+            unset($missing[$number]);
+
+            return $translations[$number] ?? $match[0];
+        }, $text);
+
+        return [$restored ?? $text, $restored !== null && $missing === []];
     }
 }

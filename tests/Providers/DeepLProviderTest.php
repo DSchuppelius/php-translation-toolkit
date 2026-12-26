@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Tests\Providers;
 
 use GuzzleHttp\Psr7\Response;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Tests\Support\RecordsHttp;
 use TranslationToolkit\Entities\{GlossaryEntry, TranslateOptions};
@@ -337,5 +338,151 @@ final class DeepLProviderTest extends TestCase {
         $this->expectException(TranslationException::class);
         $this->expectExceptionMessage('Zielsprache "xx"');
         $provider->translate('Text', 'xx');
+    }
+
+    private function invoiceGlossary(): TranslateOptions {
+        return new TranslateOptions(glossary: [new GlossaryEntry('Rechnung', 'invoice')]);
+    }
+
+    /** @return list<string> Methode und Pfad der aufgezeichneten Requests */
+    private function calls(): array {
+        $calls = [];
+        for ($i = 0; $i < count($this->history); $i++) {
+            $calls[] = $this->requestAt($i)->getMethod() . ' ' . $this->requestAt($i)->getUri()->getPath();
+        }
+
+        return $calls;
+    }
+
+    /** @return iterable<string, array{int}> */
+    public static function temporaryOrForeignErrors(): iterable {
+        foreach ([400, 401, 403, 429, 456, 500, 503] as $status) {
+            yield "HTTP {$status}" => [$status];
+        }
+    }
+
+    #[DataProvider('temporaryOrForeignErrors')]
+    public function test_a_failed_update_does_not_create_another_glossary(int $status): void {
+        $store = new InMemoryGlossaryIdStore;
+        $store->set('gl-existing');
+        $store->setSyncedFingerprint('older');
+        $provider = $this->createProvider([new Response($status)], store: $store);
+        $provider->setMaxRetries(1);
+
+        try {
+            $provider->translate('Rechnung', 'en', 'de', $this->invoiceGlossary());
+            $this->fail('Erwartet: TranslationException');
+        } catch (TranslationException $e) {
+            $this->assertSame($status, $e->getCode());
+        }
+
+        $this->assertSame(['PUT /v3/glossaries/gl-existing/dictionaries'], $this->calls());
+        $this->assertSame('gl-existing', $store->get());
+        $this->assertSame('older', $store->getSyncedFingerprint());
+    }
+
+    /** Glossar bei DeepL gelöscht oder Schlüssel eines anderen Kontos: Der Fingerprint stimmt noch, die ID nicht mehr. */
+    public function test_a_glossary_missing_at_translation_is_recreated_once(): void {
+        $store = new InMemoryGlossaryIdStore;
+        $provider = $this->createProvider([
+            $this->jsonResponse(['glossary_id' => 'gl-1']),
+            $this->jsonResponse(['translations' => [['text' => 'invoice']]]),
+            new Response(404),
+            new Response(404),
+            $this->jsonResponse(['glossary_id' => 'gl-2']),
+            $this->jsonResponse(['translations' => [['text' => 'invoice']]]),
+            $this->jsonResponse(['translations' => [['text' => 'invoice']]]),
+        ], store: $store);
+
+        $provider->translate('Rechnung', 'en', 'de', $this->invoiceGlossary());
+        $result = $provider->translate('Rechnung', 'en', 'de', $this->invoiceGlossary());
+        $provider->translate('Rechnung', 'en', 'de', $this->invoiceGlossary());
+
+        $this->assertSame('invoice', $result->text);
+        $this->assertTrue($result->deterministicTerminology);
+        $this->assertSame('gl-2', $store->get());
+        $this->assertSame([
+            'POST /v3/glossaries',
+            'POST /v2/translate',
+            'POST /v2/translate',
+            'PUT /v3/glossaries/gl-1/dictionaries',
+            'POST /v3/glossaries',
+            'POST /v2/translate',
+            'POST /v2/translate',
+        ], $this->calls());
+        $this->assertSame('gl-2', $this->bodyAt(5)['glossary_id']);
+    }
+
+    /** Ein 404 aus anderem Grund (falsche Basis-URL) legt kein Glossar an und läuft nicht im Kreis. */
+    public function test_a_lasting_not_found_is_reported_after_one_retry(): void {
+        $store = new InMemoryGlossaryIdStore;
+        $provider = $this->createProvider([
+            $this->jsonResponse(['glossary_id' => 'gl-1']),
+            new Response(404),
+            $this->jsonResponse([]),
+            new Response(404),
+        ], store: $store);
+
+        try {
+            $provider->translate('Rechnung', 'en', 'de', $this->invoiceGlossary());
+            $this->fail('Erwartet: TranslationException');
+        } catch (TranslationException $e) {
+            $this->assertSame(404, $e->getCode());
+        }
+
+        $this->assertSame(['POST /v3/glossaries', 'POST /v2/translate', 'PUT /v3/glossaries/gl-1/dictionaries', 'POST /v2/translate'], $this->calls());
+        $this->assertSame('gl-1', $store->get());
+    }
+
+    public function test_not_found_without_a_glossary_is_not_retried(): void {
+        $provider = $this->createProvider([new Response(404)]);
+
+        try {
+            $provider->translate('Rechnung', 'en', 'de');
+            $this->fail('Erwartet: TranslationException');
+        } catch (TranslationException $e) {
+            $this->assertSame(404, $e->getCode());
+        }
+        $this->assertCount(1, $this->history);
+    }
+
+    public function test_later_chunks_use_the_recreated_glossary(): void {
+        $store = new InMemoryGlossaryIdStore;
+        $translations = static fn (int $count): array => ['translations' => array_fill(0, $count, ['text' => 'x'])];
+        $provider = $this->createProvider([
+            $this->jsonResponse(['glossary_id' => 'gl-1']),
+            $this->jsonResponse($translations(1)),
+            new Response(404),
+            new Response(404),
+            $this->jsonResponse(['glossary_id' => 'gl-2']),
+            $this->jsonResponse($translations(50)),
+            $this->jsonResponse($translations(1)),
+        ], store: $store);
+
+        $provider->translate('Rechnung', 'en', 'de', $this->invoiceGlossary());
+        $results = $provider->translateBatch(array_fill(0, 51, 'Rechnung'), 'en', 'de', $this->invoiceGlossary());
+
+        $this->assertCount(51, $results);
+        $this->assertSame('gl-2', $this->bodyAt(6)['glossary_id']);
+    }
+
+    /** DeepL lehnt doppelte Quellbegriffe, Steuerzeichen und Leerraum am Rand ab. */
+    public function test_glossary_lines_are_clean_and_unique(): void {
+        $provider = $this->createProvider([
+            $this->jsonResponse(['glossary_id' => 'gl-1']),
+            $this->jsonResponse(['translations' => [['text' => 'x']]]),
+        ]);
+
+        $provider->translate('Text', 'en', 'de', new TranslateOptions(glossary: [
+            new GlossaryEntry('Rechnung', 'invoice'),
+            new GlossaryEntry('Rechnung ', 'bill'),
+            new GlossaryEntry("offene\tRechnung", "open\r\ninvoice\u{2028}"),
+            new GlossaryEntry('offene Rechnung', 'unpaid'),
+            new GlossaryEntry('Arm', 'arm'),
+            new GlossaryEntry('arm', 'poor'),
+            new GlossaryEntry('', 'leer'),
+        ]));
+
+        $this->assertSame("Rechnung\tinvoice\noffene Rechnung\topen invoice\nArm\tarm\narm\tpoor", $this->bodyAt(0)['dictionaries'][0]['entries']);
     }
 }

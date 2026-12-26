@@ -16,7 +16,7 @@ use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Tests\Support\RecordsHttp;
-use TranslationToolkit\Entities\{GlossaryEntry, TranslateOptions};
+use TranslationToolkit\Entities\{GlossaryEntry, TranslateOptions, TranslationResult};
 use TranslationToolkit\Enums\TextFormat;
 use TranslationToolkit\Exceptions\TranslationException;
 use TranslationToolkit\Providers\LibreTranslateProvider;
@@ -233,5 +233,131 @@ final class LibreTranslateProviderTest extends TestCase {
 
         $this->expectException(TranslationException::class);
         $provider->preflight();
+    }
+
+    /**
+     * Übersetzt über einen Dienst, der den Text bis auf $change unverändert zurückgibt.
+     *
+     * @param list<GlossaryEntry> $glossary
+     * @param (\Closure(string): string)|null $change
+     */
+    private function translateEchoed(string $text, array $glossary, ?\Closure $change = null, TextFormat $format = TextFormat::Text): TranslationResult {
+        $provider = new LibreTranslateProvider('https://lt.example.test', null, null, $this->respondingClient(function (array $body) use ($change): array {
+            $sent = $body['q'][0] ?? null;
+            $this->assertIsString($sent);
+
+            return ['translatedText' => [$change === null ? $sent : $change($sent)]];
+        }));
+
+        return $provider->translate($text, 'en', 'de', new TranslateOptions(format: $format, glossary: $glossary));
+    }
+
+    /** @return iterable<string, array{string, list<GlossaryEntry>, string}> */
+    public static function glossaryTexts(): iterable {
+        $invoice = new GlossaryEntry('Rechnung', 'invoice');
+        yield 'späterer Begriff steckt im Token und im Wort' => ['Die Rechnung zum Termin', [$invoice, new GlossaryEntry('Term', 'deadline')], 'Die invoice zum Termin'];
+        yield 'einzelner Buchstabe' => ['Rechnung x', [$invoice, new GlossaryEntry('x', 'mal')], 'invoice mal'];
+        yield 'einzelne Ziffer' => ['Rechnung 0 und 10', [$invoice, new GlossaryEntry('0', 'null')], 'invoice null und 10'];
+        yield 'Ziffer aus dem Token eines anderen Begriffs' => [
+            'Angebot Rechnung und Angebot',
+            [new GlossaryEntry('Angebot', 'quote'), $invoice, new GlossaryEntry('1', 'one')],
+            'quote invoice und quote',
+        ];
+        yield 'längster Begriff zuerst' => [
+            'Rechnung, Rechnungsnummer, Rechnung Nummer',
+            [$invoice, new GlossaryEntry('Rechnungsnummer', 'invoice number'), new GlossaryEntry('Rechnung Nummer', 'invoice no.')],
+            'invoice, invoice number, invoice no.',
+        ];
+        yield 'Übersetzung enthält einen anderen Begriff' => ['Rechnung', [$invoice, new GlossaryEntry('invoice', 'bill')], 'invoice'];
+        yield 'Umlaut ist Teil des Wortes' => ['Übermaß Maß', [new GlossaryEntry('Maß', 'measure'), new GlossaryEntry('ber', 'x')], 'Übermaß measure'];
+        yield 'Schreibweise der Fundstelle' => ['RECHNUNG', [$invoice], 'invoice'];
+        yield 'genaue Schreibweise vor der ungefähren' => ['Arm und arm und ARM', [new GlossaryEntry('Arm', 'arm'), new GlossaryEntry('arm', 'poor')], 'arm und poor und arm'];
+        yield 'griechisches Schluss-Sigma' => ['ΛΟΓΟΣ', [new GlossaryEntry('λογος', 'word')], 'word'];
+        yield 'Sonderzeichen am Rand' => ['5% auf C++ und .NET', [new GlossaryEntry('%', ' percent'), new GlossaryEntry('C++', 'cpp'), new GlossaryEntry('.NET', 'dotnet')], '5percent auf cpp und dotnet'];
+        yield 'Schrift ohne Leerzeichen' => ['請求書を送る', [new GlossaryEntry('請求書', 'invoice')], 'invoiceを送る'];
+        yield 'lateinischer Begriff in japanischem Text' => ['ERPシステム', [new GlossaryEntry('ERP', 'erp')], 'erpシステム'];
+        yield 'Text enthält ein Token' => ['Code XLTTERM0X, xlttermQ0x und Rechnung', [$invoice], 'Code XLTTERM0X, xlttermQ0x und invoice'];
+    }
+
+    /** @param list<GlossaryEntry> $glossary */
+    #[DataProvider('glossaryTexts')]
+    public function test_glossary_terms_are_replaced_as_whole_words_in_one_pass(string $text, array $glossary, string $expected): void {
+        $result = $this->translateEchoed($text, $glossary);
+
+        $this->assertSame($expected, $result->text);
+        $this->assertTrue($result->deterministicTerminology);
+    }
+
+    public function test_terms_inside_other_words_are_not_forced(): void {
+        $result = $this->translateEchoed('Der Artikel', [new GlossaryEntry('Art', 'kind')]);
+
+        $this->assertSame('Der Artikel', $result->text);
+        $this->assertFalse($result->deterministicTerminology);
+    }
+
+    public function test_a_token_in_other_spelling_still_becomes_the_translation(): void {
+        $glossary = [new GlossaryEntry('Rechnung', 'invoice')];
+
+        foreach ([strtolower(...), static fn (string $text): string => str_replace('0', ' 0 ', $text)] as $change) {
+            $result = $this->translateEchoed('Die Rechnung', $glossary, $change);
+            $this->assertSame('invoice', strstr($result->text, 'invoice'));
+            $this->assertTrue($result->deterministicTerminology);
+        }
+    }
+
+    public function test_a_lost_token_is_reported_as_not_forced(): void {
+        $glossary = [new GlossaryEntry('Rechnung', 'invoice'), new GlossaryEntry('Angebot', 'quote')];
+
+        $lost = $this->translateEchoed('Rechnung und Angebot', $glossary, static fn (string $text): string => (string) preg_replace('/ und .*/', ' and', $text));
+        $this->assertSame('invoice and', $lost->text);
+        $this->assertFalse($lost->deterministicTerminology);
+
+        // Auch ein mehrfach vorkommender Begriff muss an jeder Stelle ankommen
+        $once = $this->translateEchoed('Rechnung und Rechnung', $glossary, static fn (string $text): string => (string) preg_replace('/ und .*/', '', $text));
+        $this->assertSame('invoice', $once->text);
+        $this->assertFalse($once->deterministicTerminology);
+    }
+
+    public function test_html_glossary_leaves_tags_alone_and_encodes_translations(): void {
+        $result = $this->translateEchoed(
+            '<!-- Rechnung --><a href="/rechnung" title="a > Rechnung">Rechnung &amp; R&amp;D</a><style>.rechnung{}</style> &lt;Rechnung&gt;',
+            [new GlossaryEntry('Rechnung', 'invoice <b>'), new GlossaryEntry('R&D', 'F&E'), new GlossaryEntry('lt', 'x')],
+            format: TextFormat::Html,
+        );
+
+        $this->assertSame(
+            '<!-- Rechnung --><a href="/rechnung" title="a > Rechnung">invoice &lt;b&gt; &amp; F&amp;E</a><style>.rechnung{}</style> &lt;invoice &lt;b&gt;&gt;',
+            $result->text
+        );
+        $this->assertTrue($result->deterministicTerminology);
+    }
+
+    public function test_html_without_a_match_is_sent_as_it_is(): void {
+        $html = '<p class=x>Gr&uuml;&szlig;e&nbsp;& mehr <br> 5 < 7';
+
+        $this->assertSame($html, $this->translateEchoed($html, [new GlossaryEntry('Rechnung', 'invoice')], format: TextFormat::Html)->text);
+    }
+
+    public function test_a_large_glossary_is_applied(): void {
+        $glossary = array_map(static fn (int $i): GlossaryEntry => new GlossaryEntry("Begriff{$i}mitlangemNamen", "term{$i}"), range(1, 5000));
+
+        $this->assertSame('term1 term5000 Begriff5001mitlangemNamen', $this->translateEchoed('Begriff1mitlangemNamen Begriff5000mitlangemNamen Begriff5001mitlangemNamen', $glossary)->text);
+    }
+
+    public function test_a_text_may_contain_thousands_of_terms(): void {
+        $numbers = range(1, 3000);
+        $glossary = array_map(static fn (int $i): GlossaryEntry => new GlossaryEntry("Begriff{$i}", "term{$i}"), $numbers);
+        $text = static fn (string $word): string => implode(' ', array_map(static fn (int $i): string => $word . $i, $numbers));
+
+        $result = $this->translateEchoed($text('Begriff'), $glossary);
+
+        $this->assertSame($text('term'), $result->text);
+        $this->assertTrue($result->deterministicTerminology);
+    }
+
+    public function test_invalid_utf8_with_a_glossary_fails_clearly(): void {
+        $this->expectException(TranslationException::class);
+        $this->expectExceptionMessage('UTF-8');
+        $this->translateEchoed("Rechnung \xFF", [new GlossaryEntry('Rechnung', 'invoice')]);
     }
 }
