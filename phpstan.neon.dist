@@ -1,6 +1,8 @@
 includes:
     # Prozesse startet nur CommonToolkit\Helper\Shell (Zeitgrenze, Abbruch des Prozessbaums)
     - vendor/dschuppelius/php-common-toolkit/phpstan-rules.neon
+    # Toolkit-Helfer statt roher PHP-Funktionen (File, Folder, NumberHelper, JsonHelper ...), Entscheidung 25.12.2026
+    - vendor/dschuppelius/php-common-toolkit/phpstan-helper-rules.neon
 
 parameters:
     level: 8
@@ -14,3 +16,8 @@ parameters:
     tmpDir: var/phpstan
     # Veraltete Ausnahmen (ignoreErrors, @phpstan-ignore) fallen auf, statt still liegen zu bleiben
     reportUnmatchedIgnoredErrors: true
+    ignoreErrors:
+        # Die Regel gilt dem Paketcode; Tests legen Dateien und Erwartungen bewusst mit PHP selbst an.
+        -
+            identifier: commonToolkit.preferHelper
+            path: tests/*

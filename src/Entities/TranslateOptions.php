@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace TranslationToolkit\Entities;
 
+use CommonToolkit\Helper\Data\JsonHelper;
 use TranslationToolkit\Enums\{Formality, TextFormat};
 
 /**
@@ -61,13 +62,13 @@ final class TranslateOptions {
      * Förmlichkeit verändern das Übersetzungsergebnis.
      */
     public function fingerprint(): string {
-        return hash('sha256', (string) json_encode([
+        return hash('sha256', JsonHelper::tryEncode([
             'format' => $this->format->value,
             'formality' => $this->formality->value,
             'glossary' => array_map(
                 static fn (GlossaryEntry $e): array => $e->toArray(),
                 $this->glossaryEntries()
             ),
-        ], JSON_UNESCAPED_UNICODE));
+        ], JSON_UNESCAPED_UNICODE) ?? '');
     }
 }

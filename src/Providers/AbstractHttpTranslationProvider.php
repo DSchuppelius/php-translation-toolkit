@@ -14,6 +14,8 @@ namespace TranslationToolkit\Providers;
 
 use APIToolkit\Contracts\Abstracts\API\ClientAbstract;
 use APIToolkit\Exceptions\ApiException;
+use CommonToolkit\Helper\Data\JsonHelper;
+use InvalidArgumentException;
 use Psr\Http\Message\ResponseInterface;
 use Throwable;
 use TranslationToolkit\Contracts\Interfaces\TranslationProviderInterface;
@@ -89,9 +91,11 @@ abstract class AbstractHttpTranslationProvider extends ClientAbstract implements
      */
     protected function decodeJsonResponse(ResponseInterface $response): array {
         try {
-            $decoded = json_decode((string) $response->getBody(), true, 512, JSON_THROW_ON_ERROR);
-        } catch (\JsonException $e) {
-            throw new TranslationException(sprintf('%s-Antwort ist kein gültiges JSON: %s', $this->providerLabel(), $e->getMessage()), 0, $e);
+            $decoded = JsonHelper::decode((string) $response->getBody());
+        } catch (InvalidArgumentException $e) {
+            // Die Ursache nennt den JSON-Fehler, wie vor der Umstellung auf den Helfer
+            $cause = $e->getPrevious() ?? $e;
+            throw new TranslationException(sprintf('%s-Antwort ist kein gültiges JSON: %s', $this->providerLabel(), $cause->getMessage()), 0, $cause);
         }
 
         if (!is_array($decoded)) {

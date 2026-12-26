@@ -30,7 +30,8 @@
   "require": {
     "php": ">=8.2 <8.7",
     "ext-mbstring": "*",
-    "daniel-jorg-schuppelius/php-api-toolkit": "^2.2"
+    "daniel-jorg-schuppelius/php-api-toolkit": "^2.2",
+    "dschuppelius/php-common-toolkit": "^2.29"
   },
   "autoload-dev": {
     "psr-4": {
@@ -40,8 +41,7 @@
   "require-dev": {
     "phpunit/phpunit": "^11.0",
     "phpstan/phpstan": "^2.1",
-    "laravel/pint": "^1.27",
-    "dschuppelius/php-common-toolkit": "^2.9"
+    "laravel/pint": "^1.27"
   },
   "scripts": {
     "test": "vendor/bin/phpunit",
