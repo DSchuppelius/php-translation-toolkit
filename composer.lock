@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "dd32cb66edab3561b7d2db7a62885e33",
+    "content-hash": "89708ef05ccaed2c6a01a0c9a18a02d3",
     "packages": [
         {
             "name": "brick/math",
@@ -118,16 +118,16 @@
         },
         {
             "name": "dschuppelius/php-common-toolkit",
-            "version": "v2.19.2.1",
+            "version": "v2.29.1",
             "source": {
                 "type": "git",
                 "url": "https://github.com/DSchuppelius/php-common-toolkit.git",
-                "reference": "4cea7d9aed7837aebcfc8ddecfe55bf3ebe45708"
+                "reference": "47c6e65e683fc1eb58f6fcf4a9072f0bbc410b9f"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/DSchuppelius/php-common-toolkit/zipball/4cea7d9aed7837aebcfc8ddecfe55bf3ebe45708",
-                "reference": "4cea7d9aed7837aebcfc8ddecfe55bf3ebe45708",
+                "url": "https://api.github.com/repos/DSchuppelius/php-common-toolkit/zipball/47c6e65e683fc1eb58f6fcf4a9072f0bbc410b9f",
+                "reference": "47c6e65e683fc1eb58f6fcf4a9072f0bbc410b9f",
                 "shasum": ""
             },
             "require": {
@@ -135,15 +135,20 @@
                 "ext-bcmath": "*",
                 "ext-dom": "*",
                 "ext-intl": "*",
+                "ext-xmlreader": "*",
                 "ext-zip": "*",
                 "maxmind-db/reader": "^1.11",
-                "php": ">=8.1 <8.6",
+                "php": ">=8.2 <8.7",
                 "symfony/process": "^6.4 || ^7.0 || ^8.0"
             },
             "require-dev": {
                 "laravel/pint": "^1.27",
                 "phpstan/phpstan": "^2.1",
                 "phpunit/phpunit": "^11.0"
+            },
+            "suggest": {
+                "ext-exif": "EXIF-Drehung von JPEG vor dem Schwärzen anwenden (ImageRedactHelper)",
+                "ext-gd": "Bilder schwärzen (ImageRedactHelper)"
             },
             "type": "library",
             "autoload": {
@@ -169,25 +174,29 @@
                 "issues": "https://github.com/DSchuppelius/php-common-toolkit/issues",
                 "source": "https://github.com/DSchuppelius/php-common-toolkit"
             },
-            "time": "2026-12-17T09:39:04+00:00"
+            "time": "2026-12-26T02:15:01+00:00"
         },
         {
             "name": "dschuppelius/php-config-toolkit",
-            "version": "v0.5.16.2",
+            "version": "v0.5.17",
             "source": {
                 "type": "git",
                 "url": "https://github.com/DSchuppelius/php-config-toolkit.git",
-                "reference": "8ad78602548847d8781a4d4ad6221480199988f4"
+                "reference": "ab04519150fc120ffec9ddd381ac2e739c1d86af"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/DSchuppelius/php-config-toolkit/zipball/8ad78602548847d8781a4d4ad6221480199988f4",
-                "reference": "8ad78602548847d8781a4d4ad6221480199988f4",
+                "url": "https://api.github.com/repos/DSchuppelius/php-config-toolkit/zipball/ab04519150fc120ffec9ddd381ac2e739c1d86af",
+                "reference": "ab04519150fc120ffec9ddd381ac2e739c1d86af",
                 "shasum": ""
             },
             "require": {
                 "dschuppelius/php-error-toolkit": "^2.8.1",
-                "php": ">=8.0 <8.6"
+                "php": ">=8.2 <8.7"
+            },
+            "conflict": {
+                "daniel-jorg-schuppelius/php-pdf-toolkit": "<0.34.0",
+                "dschuppelius/php-common-toolkit": "<2.19.1"
             },
             "require-dev": {
                 "laravel/pint": "^1.27",
@@ -218,24 +227,24 @@
                 "issues": "https://github.com/DSchuppelius/php-config-toolkit/issues",
                 "source": "https://github.com/DSchuppelius/php-config-toolkit"
             },
-            "time": "2026-12-17T09:37:57+00:00"
+            "time": "2026-12-25T10:13:07+00:00"
         },
         {
             "name": "dschuppelius/php-error-toolkit",
-            "version": "v2.8.7.2",
+            "version": "v2.10.0",
             "source": {
                 "type": "git",
                 "url": "https://github.com/DSchuppelius/php-error-toolkit.git",
-                "reference": "093432fdcdd99dfa2a0a579fdb624fe66b6d39a0"
+                "reference": "1f9ac91d2fdd6b3c75c5da27933477f48526d816"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/DSchuppelius/php-error-toolkit/zipball/093432fdcdd99dfa2a0a579fdb624fe66b6d39a0",
-                "reference": "093432fdcdd99dfa2a0a579fdb624fe66b6d39a0",
+                "url": "https://api.github.com/repos/DSchuppelius/php-error-toolkit/zipball/1f9ac91d2fdd6b3c75c5da27933477f48526d816",
+                "reference": "1f9ac91d2fdd6b3c75c5da27933477f48526d816",
                 "shasum": ""
             },
             "require": {
-                "php": ">=8.1 <8.6",
+                "php": ">=8.2 <8.7",
                 "psr/log": "^3.0"
             },
             "require-dev": {
@@ -280,7 +289,7 @@
                 "issues": "https://github.com/DSchuppelius/php-error-toolkit/issues",
                 "source": "https://github.com/DSchuppelius/php-error-toolkit"
             },
-            "time": "2026-12-17T09:36:08+00:00"
+            "time": "2026-12-25T16:02:03+00:00"
         },
         {
             "name": "guzzlehttp/guzzle",
