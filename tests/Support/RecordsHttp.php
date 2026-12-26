@@ -49,6 +49,20 @@ trait RecordsHttp {
     }
 
     /**
+     * DeepL-Antwort, die jeden gesendeten Text mit vorangestelltem $prefix zurückgibt.
+     *
+     * @return \Closure(RequestInterface): Response
+     */
+    private function deepLEcho(string $prefix = ''): \Closure {
+        return function (RequestInterface $request) use ($prefix): Response {
+            /** @var array{text: list<string>} $body */
+            $body = json_decode((string) $request->getBody(), true);
+
+            return $this->jsonResponse(['translations' => array_map(static fn (string $text): array => ['text' => $prefix . $text], $body['text'])]);
+        };
+    }
+
+    /**
      * Aufgezeichneter Request aus der Guzzle-History.
      */
     private function requestAt(int $index): RequestInterface {

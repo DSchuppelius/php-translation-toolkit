@@ -33,7 +33,7 @@ interface TranslationProviderInterface {
      * Übersetzt einen Text in die Zielsprache.
      *
      * @param string $text Der zu übersetzende Text
-     * @param string $targetLang Zielsprache (ISO 639-1, z.B. "de")
+     * @param string $targetLang Zielsprache (ISO 639-1, z.B. "de"; Varianten wie "en-gb", soweit der Anbieter sie kennt)
      * @param string|null $sourceLang Quellsprache oder null für automatische Erkennung
      * @param TranslateOptions|null $options Format, Förmlichkeit, Glossar (null = Defaults)
      * @throws TranslationException bei Konfigurations-, Transport- oder API-Fehlern
@@ -47,7 +47,11 @@ interface TranslationProviderInterface {
 
     /**
      * Übersetzt mehrere Texte in möglichst wenigen API-Aufrufen (Provider
-     * bündeln nach ihren Limits, z.B. DeepL 50, Azure 100 Texte je Request).
+     * bündeln nach ihren Limits für Anzahl und Größe einer Anfrage).
+     *
+     * Scheitert ein späterer Aufruf, trägt die Ausnahme die Ergebnisse der
+     * gelungenen ({@see TranslationException::withPartialResults()}) — sie
+     * sind beim Anbieter abgerechnet.
      *
      * @param list<string> $texts
      * @return list<TranslationResult> Ergebnisse in Eingabereihenfolge
@@ -77,7 +81,7 @@ interface TranslationProviderInterface {
     public function preflight(): void;
 
     /**
-     * Unterstützte Zielsprachen (ISO 639-1, kleingeschrieben).
+     * Unterstützte Zielsprachen (ISO 639-1, kleingeschrieben; Varianten wie "en-gb").
      *
      * @return list<string>
      * @throws TranslationException wenn die Liste beim Anbieter erfragt wird und der Aufruf scheitert

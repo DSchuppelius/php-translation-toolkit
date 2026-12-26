@@ -14,13 +14,13 @@ namespace TranslationToolkit\Providers;
 
 use APIToolkit\API\Authentication\ApiKeyAuthentication;
 use APIToolkit\Exceptions\ApiException;
-use CommonToolkit\Helper\Data\StringHelper;
+use CommonToolkit\Helper\Data\{JsonHelper, StringHelper};
 use GuzzleHttp\Client as HttpClient;
 use Psr\Log\LoggerInterface;
 use TranslationToolkit\Contracts\Interfaces\GlossaryIdStoreInterface;
 use TranslationToolkit\Entities\{GlossaryEntry, TranslateOptions, TranslationResult};
 use TranslationToolkit\Enums\{Formality, TextFormat};
-use TranslationToolkit\Exceptions\TranslationException;
+use TranslationToolkit\Exceptions\{QuotaExceededException, TranslationException};
 use TranslationToolkit\Stores\InMemoryGlossaryIdStore;
 
 /**
@@ -52,11 +52,15 @@ class DeepLProvider extends AbstractHttpTranslationProvider {
     /** Maximale Textanzahl pro /v2/translate-Request laut DeepL-API */
     private const MAX_BATCH_SIZE = 50;
 
-    /** @var list<string> DeepL-Zielsprachen (ISO 639-1, Stand 2026) */
+    /** DeepL begrenzt die ganze Anfrage auf 128 KiB; der Abstand deckt Kopfzeilen und übrige Parameter. */
+    private const MAX_TEXT_BYTES = 120 * 1024;
+
+    /** @var list<string> DeepL-Zielsprachen (ISO 639-1 und regionale Varianten, Stand 2026) */
     private const TARGET_LANGUAGES = [
-        'ar', 'bg', 'cs', 'da', 'de', 'el', 'en', 'es', 'et', 'fi', 'fr', 'he',
-        'hu', 'id', 'it', 'ja', 'ko', 'lt', 'lv', 'nb', 'nl', 'pl', 'pt', 'ro',
-        'ru', 'sk', 'sl', 'sv', 'th', 'tr', 'uk', 'vi', 'zh',
+        'ar', 'bg', 'cs', 'da', 'de', 'de-ch', 'de-de', 'el', 'en', 'en-gb', 'en-us',
+        'es', 'es-419', 'es-es', 'et', 'fi', 'fr', 'fr-ca', 'fr-fr', 'he', 'hu', 'id',
+        'it', 'ja', 'ko', 'lt', 'lv', 'nb', 'nl', 'pl', 'pt', 'pt-br', 'pt-pt', 'ro',
+        'ru', 'sk', 'sl', 'sv', 'th', 'tr', 'uk', 'vi', 'zh', 'zh-hans', 'zh-hant',
     ];
 
     private readonly GlossaryIdStoreInterface $glossaryIdStore;
@@ -134,9 +138,10 @@ class DeepLProvider extends AbstractHttpTranslationProvider {
         $glossaryId = $this->syncGlossary($sourceLang, $targetLang, $options);
         $resynced = false;
 
-        $results = [];
-        foreach (array_chunk($texts, self::MAX_BATCH_SIZE) as $chunk) {
+        // Gemessen wird das JSON der Anfrage: Umlaute und Kyrillisch stehen darin als \uXXXX.
+        $batches = self::batches($texts, self::MAX_BATCH_SIZE, self::MAX_TEXT_BYTES, static fn (string $text): int => strlen(JsonHelper::tryEncode($text) ?? '') + 1);
 
+        return self::translateBatches($batches, function (array $chunk) use ($targetLang, $sourceLang, $options, &$glossaryId, &$resynced): array {
             $payload = [
                 'text' => $chunk,
                 'target_lang' => strtoupper($targetLang),
@@ -173,6 +178,7 @@ class DeepLProvider extends AbstractHttpTranslationProvider {
                 throw new TranslationException('Unerwartete DeepL-Antwort: Anzahl der Übersetzungen passt nicht zur Anfrage');
             }
 
+            $results = [];
             foreach ($chunk as $i => $text) {
                 $translation = $translations[$i] ?? null;
                 if (!is_array($translation) || !isset($translation['text']) || !is_string($translation['text'])) {
@@ -192,9 +198,9 @@ class DeepLProvider extends AbstractHttpTranslationProvider {
                     deterministicTerminology: $glossaryId !== null,
                 );
             }
-        }
 
-        return $results;
+            return $results;
+        });
     }
 
     /**
@@ -227,8 +233,11 @@ class DeepLProvider extends AbstractHttpTranslationProvider {
             return null;
         }
 
+        // Ein Dictionary der Grundsprache gilt für alle ihre Varianten. Beides nebeneinander
+        // (EN und EN-GB) lehnt DeepL in einem Glossar ab.
+        $dictionaryLang = explode('-', strtoupper($targetLang))[0];
         $tsv = self::toTsv($entries);
-        $fingerprint = hash('sha256', strtoupper($sourceLang) . '|' . strtoupper($targetLang) . '|' . $tsv);
+        $fingerprint = hash('sha256', strtoupper($sourceLang) . '|' . $dictionaryLang . '|' . $tsv);
 
         // Unverändertes Glossar -> kein Remote-Sync nötig (spart pro
         // Übersetzung einen PUT; der Fingerprint überlebt in persistenten
@@ -240,7 +249,7 @@ class DeepLProvider extends AbstractHttpTranslationProvider {
 
         $dictionary = [
             'source_lang' => strtoupper($sourceLang),
-            'target_lang' => strtoupper($targetLang),
+            'target_lang' => $dictionaryLang,
             'entries' => $tsv,
             'entries_format' => 'tsv',
         ];
@@ -299,7 +308,7 @@ class DeepLProvider extends AbstractHttpTranslationProvider {
 
     protected function translateApiException(ApiException $e): TranslationException {
         if ($e->getCode() === self::HTTP_QUOTA_EXCEEDED) {
-            return new TranslationException('DeepL-Zeichenkontingent erschöpft (HTTP 456)', self::HTTP_QUOTA_EXCEEDED, $e);
+            return new QuotaExceededException('DeepL-Zeichenkontingent erschöpft (HTTP 456)', self::HTTP_QUOTA_EXCEEDED, $e);
         }
 
         return parent::translateApiException($e);

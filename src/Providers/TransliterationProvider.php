@@ -33,9 +33,11 @@ use Transliterator;
  *
  * Grenzen, die bewusst so sind:
  * - Die Zielsprache wird ignoriert; das Ergebnis ist eine Umschrift, keine
- *   Übersetzung. Es trägt sie dennoch im {@see TranslationResult}, damit der
- *   Aufrufer nichts unterscheiden muss.
- * - Lateinischer Text bleibt unverändert – auch das ist ein Ergebnis.
+ *   Übersetzung. Es trägt sie dennoch im {@see TranslationResult}, dazu
+ *   {@see TranslationResult::$transliterated} – daran erkennt der Aufrufer die
+ *   Umschrift, und der TranslationService legt sie nicht in den Cache.
+ * - Lateinischer Text bleibt unverändert, auch neben anderer Schrift („Müller
+ *   (Мюллер)" -> „Müller (Muller)") – auch das ist ein Ergebnis.
  * - Ohne die intl-Erweiterung ist der Provider nicht verfügbar.
  */
 final class TransliterationProvider implements TranslationProviderInterface {
@@ -70,23 +72,29 @@ final class TransliterationProvider implements TranslationProviderInterface {
             throw new TranslationException('Transliteration nicht verfügbar: intl-Erweiterung fehlt oder die ICU-Regel ist unbekannt');
         }
 
-        $romanisiert = $text;
-        // Reiner Latin-1-Text bliebe ohnehin unverändert; der Test spart den ICU-Aufruf
-        // und hält Umlaute fern, die Latin-ASCII sonst zu "ae"/"oe" abbauen würde.
-        if (preg_match('/[^\p{Latin}\p{Common}\p{Inherited}]/u', $text) === 1) {
-            $ergebnis = $transliterator->transliterate($text);
-            if (is_string($ergebnis) && $ergebnis !== '') {
-                $romanisiert = $ergebnis;
-            }
-        }
+        // Lateinische Abschnitte bleiben stehen, sonst baute die Regel ihre Umlaute ab („Müller" -> „Muller").
+        // Die Abschnitte dazwischen gehen am Stück an ICU, samt Satzzeichen und Dehnungsstrichen.
+        $romanisiert = preg_replace_callback(
+            '/\p{Latin}[\p{Latin}\p{M}]*+(*SKIP)(*FAIL)|\P{Latin}+/u',
+            static function (array $abschnitt) use ($transliterator): string {
+                if (preg_match('/[^\p{Latin}\p{Common}\p{Inherited}]/u', $abschnitt[0]) !== 1) {
+                    return $abschnitt[0];
+                }
+                $ergebnis = $transliterator->transliterate($abschnitt[0]);
+
+                return is_string($ergebnis) && $ergebnis !== '' ? $ergebnis : $abschnitt[0];
+            },
+            $text
+        );
 
         return new TranslationResult(
-            text: $romanisiert,
+            text: $romanisiert ?? $text,
             sourceText: $text,
             targetLang: strtolower($targetLang),
             detectedSourceLang: null,
             provider: $this->getName(),
             charCount: mb_strlen($text),
+            transliterated: true,
         );
     }
 

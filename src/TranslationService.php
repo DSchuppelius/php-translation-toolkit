@@ -24,6 +24,9 @@ use TranslationToolkit\Exceptions\TranslationException;
  * Orchestriert Übersetzungen: Cache prüfen -> Provider aufrufen -> Cache füllen
  * -> Nutzung melden (ADR-0010-Flow).
  *
+ * Behelfe bleiben aus dem Cache: Eine Umschrift und die Übersetzung eines
+ * eingesprungenen Providers gelten nur, bis der vorgesehene wieder antwortet.
+ *
  * $defaultOptions (z.B. ein Mandanten-Glossar des Hosts) greifen immer dann,
  * wenn der Aufrufer keine eigenen Optionen übergibt.
  */
@@ -87,10 +90,17 @@ final class TranslationService {
         }
 
         $result = $this->provider->translate($text, $targetLang, $sourceLang, $options);
-        $this->cache?->set($hash, $sourceLang, $result);
-        $this->usageListener?->onTranslation($result);
+        $this->record($hash, $sourceLang, $result);
 
         return $result;
+    }
+
+    /** Legt ein neues Ergebnis im Cache ab und meldet den Verbrauch. */
+    private function record(string $hash, ?string $sourceLang, TranslationResult $result): void {
+        if (!$result->transliterated && !$result->fallback) {
+            $this->cache?->set($hash, $sourceLang, $result);
+        }
+        $this->usageListener?->onTranslation($result);
     }
 
     /**
@@ -113,10 +123,17 @@ final class TranslationService {
     /**
      * Übersetzt mehrere Texte: Cache-Treffer werden einzeln bedient, nur die
      * verbleibenden Texte gehen gebündelt an den Provider
-     * ({@see TranslationProviderInterface::translateBatch()}).
+     * ({@see TranslationProviderInterface::translateBatch()}). Ein Text, der
+     * mehrfach vorkommt, wird einmal übersetzt; seine Wiederholungen tragen
+     * `fromCache`.
+     *
+     * Scheitert ein späterer Teilstapel, sind die gelungenen schon im Cache
+     * und gemeldet; die Ausnahme führt sie
+     * ({@see TranslationException::getPartialResults()}).
      *
      * @param list<string> $texts
      * @return list<TranslationResult> Ergebnisse in Eingabereihenfolge
+     * @throws TranslationException bei Konfigurations-, Transport- oder API-Fehlern
      */
     public function translateMany(
         array $texts,
@@ -128,8 +145,9 @@ final class TranslationService {
         $options ??= $this->defaultOptions;
 
         $results = [];
-        $missIndexes = [];
         $missTexts = [];
+        /** @var array<string, non-empty-list<int>> $missIndexes Stellen je Cache-Schlüssel */
+        $missIndexes = [];
 
         foreach ($texts as $i => $text) {
             if (trim($text) === '') {
@@ -154,21 +172,36 @@ final class TranslationService {
                 continue;
             }
 
-            $missIndexes[] = $i;
-            $missTexts[] = $text;
+            if (!isset($missIndexes[$hash])) {
+                $missTexts[] = $text;
+            }
+            $missIndexes[$hash][] = $i;
         }
 
         if ($missTexts !== []) {
-            $translated = $this->provider->translateBatch($missTexts, $targetLang, $sourceLang, $options);
+            $hashes = array_keys($missIndexes);
+            try {
+                $translated = $this->provider->translateBatch($missTexts, $targetLang, $sourceLang, $options);
+            } catch (TranslationException $e) {
+                foreach (array_slice($e->getPartialResults(), 0, count($hashes)) as $k => $result) {
+                    $this->record($hashes[$k], $sourceLang, $result);
+                }
+
+                throw $e;
+            }
             if (count($translated) !== count($missTexts)) {
                 throw new TranslationException('Provider lieferte eine abweichende Anzahl Batch-Ergebnisse');
             }
 
             foreach ($translated as $k => $result) {
-                $hash = self::cacheHash($missTexts[$k], $sourceLang, $targetLang, $this->provider->getName(), $options);
-                $this->cache?->set($hash, $sourceLang, $result);
-                $this->usageListener?->onTranslation($result);
-                $results[$missIndexes[$k]] = $result;
+                $this->record($hashes[$k], $sourceLang, $result);
+
+                $indexes = $missIndexes[$hashes[$k]];
+                $results[array_shift($indexes)] = $result;
+                foreach ($indexes as $index) {
+                    $results[$index] = $result->with(fromCache: true);
+                    $this->usageListener?->onTranslation($results[$index]);
+                }
             }
         }
 

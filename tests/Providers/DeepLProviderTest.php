@@ -485,4 +485,66 @@ final class DeepLProviderTest extends TestCase {
 
         $this->assertSame("Rechnung\tinvoice\noffene Rechnung\topen invoice\nArm\tarm\narm\tpoor", $this->bodyAt(0)['dictionaries'][0]['entries']);
     }
+
+    public function test_translate_batch_respects_the_request_size(): void {
+        // Kyrillisch belegt im JSON sechs Byte je Zeichen, 128 KiB sind also mit 22 000 Zeichen voll
+        $texts = array_map(static fn (int $i): string => str_repeat('ж', 5000) . $i, range(1, 10));
+        $echo = $this->deepLEcho();
+        $provider = new DeepLProvider('key', httpClient: $this->mockClient([$echo, $echo, $echo]));
+        $provider->setRequestInterval(0.0);
+
+        $results = $provider->translateBatch($texts, 'de');
+
+        $this->assertSame($texts, array_column($results, 'text'));
+        $this->assertCount(3, $this->history);
+        foreach ([0, 1, 2] as $i) {
+            $this->assertLessThan(128 * 1024, strlen((string) $this->requestAt($i)->getBody()));
+        }
+    }
+
+    public function test_a_text_above_the_request_size_is_left_to_deepl(): void {
+        $provider = $this->createProvider([$this->jsonResponse(['translations' => [['text' => 'a']]]), new Response(413)]);
+
+        try {
+            $provider->translateBatch(['kurz', str_repeat('x', 130 * 1024), 'auch kurz'], 'en');
+            $this->fail('Erwartet: TranslationException');
+        } catch (TranslationException $e) {
+            $this->assertSame(413, $e->getCode());
+            $this->assertSame(['kurz'], array_column($e->getPartialResults(), 'sourceText'));
+        }
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function regionalLanguages(): iterable {
+        yield 'britisches Englisch' => ['en-gb', 'EN-GB'];
+        yield 'Großschreibung' => ['EN-US', 'EN-US'];
+        yield 'brasilianisches Portugiesisch' => ['pt-br', 'PT-BR'];
+        yield 'europäisches Portugiesisch' => ['pt-pt', 'PT-PT'];
+        yield 'vereinfachtes Chinesisch' => ['zh-hans', 'ZH-HANS'];
+        yield 'traditionelles Chinesisch' => ['zh-Hant', 'ZH-HANT'];
+    }
+
+    #[DataProvider('regionalLanguages')]
+    public function test_regional_target_languages_are_passed_on(string $language, string $sent): void {
+        $provider = $this->createProvider([$this->jsonResponse(['translations' => [['text' => 'x']]])]);
+
+        $result = $provider->translate('Text', $language);
+
+        $this->assertSame($sent, $this->bodyAt(0)['target_lang']);
+        $this->assertSame(strtolower($language), $result->targetLang);
+        $this->assertContains(strtolower($language), $provider->getSupportedTargetLanguages());
+    }
+
+    public function test_a_glossary_covers_all_variants_of_a_language(): void {
+        $translation = fn (): Response => $this->jsonResponse(['translations' => [['text' => 'invoice']]]);
+        $provider = new DeepLProvider('key', httpClient: $this->mockClient([$this->jsonResponse(['glossary_id' => 'gl-1']), $translation, $translation]));
+        $options = new TranslateOptions(glossary: [new GlossaryEntry('Rechnung', 'invoice')]);
+
+        $provider->translate('Rechnung', 'en-gb', 'de', $options);
+        $provider->translate('Rechnung', 'en', 'de', $options);
+
+        $this->assertSame('EN', $this->bodyAt(0)['dictionaries'][0]['target_lang'], 'DeepL erlaubt EN und EN-GB nicht nebeneinander');
+        $this->assertSame(['EN-GB', 'gl-1'], [$this->bodyAt(1)['target_lang'], $this->bodyAt(1)['glossary_id']]);
+        $this->assertCount(3, $this->history, 'Der Wechsel der Variante gleicht das Glossar nicht neu ab');
+    }
 }

@@ -14,7 +14,7 @@ namespace TranslationToolkit\Providers;
 
 use CommonToolkit\Helper\Data\IPHelper;
 use GuzzleHttp\Client as HttpClient;
-use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\{RequestInterface, ResponseInterface, UriInterface};
 use Psr\Log\LoggerInterface;
 use TranslationToolkit\Entities\{GlossaryEntry, TranslateOptions, TranslationResult};
 use TranslationToolkit\Enums\TextFormat;
@@ -34,6 +34,7 @@ use TranslationToolkit\Helper\GlossaryMatcher;
  *
  * Texte und Schlüssel stehen im Anfragekörper. Unverschlüsseltes HTTP ist deshalb
  * nur zu localhost und ins eigene Netz erlaubt, sonst verlangt der Provider https.
+ * Link-Local- und Metadatenadressen (169.254.0.0/16, fe80::/10) sind immer gesperrt.
  */
 class LibreTranslateProvider extends AbstractHttpTranslationProvider {
     public const NAME = 'libretranslate';
@@ -42,6 +43,15 @@ class LibreTranslateProvider extends AbstractHttpTranslationProvider {
 
     /** Endungen, die nur ein eigenes Netz auflöst (nicht öffentlich vergeben). */
     private const PRIVATE_NETWORK_SUFFIXES = ['.localhost', '.local', '.internal', '.intern', '.lan', '.home', '.home.arpa', '.corp'];
+
+    /**
+     * Netze, in denen nie ein Übersetzungsdienst läuft: Link-Local mit den Metadatendiensten der
+     * Cloud-Anbieter, auch als IPv4 in IPv6 und über NAT64, dazu die IPv6-Adresse bei AWS.
+     */
+    private const BLOCKED_NETWORKS = ['169.254.0.0/16', 'fe80::/10', '::ffff:169.254.0.0/112', '64:ff9b::169.254.0.0/112', 'fd00:ec2::254/128'];
+
+    /** Namen der Metadatendienste; zwei davon trügen sonst eine Endung des eigenen Netzes. */
+    private const BLOCKED_HOSTS = ['metadata.google.internal', 'metadata.goog', 'instance-data.ec2.internal'];
 
     /** Anfang der Maskierungs-Token (XLTTERM0X): bewusst ohne Sonderzeichen, damit MT sie nicht zerlegt. */
     private const TOKEN_PREFIX = 'XLTTERM';
@@ -52,6 +62,8 @@ class LibreTranslateProvider extends AbstractHttpTranslationProvider {
     /**
      * @param bool $allowInsecureHttp Unverschlüsseltes HTTP auch zu Hosts zulassen, die nicht als eigenes Netz
      *                                erkennbar sind (öffentlich klingender Name, der auf eine interne Adresse zeigt)
+     * @param int|null $maxBatchSize Höchstzahl der Texte je Anfrage, wenn die Instanz mit `--batch-limit` läuft;
+     *                               null schickt alle zusammen (LibreTranslate hat ab Werk keine Grenze)
      */
     public function __construct(
         ?string $baseUrl = null,
@@ -60,7 +72,12 @@ class LibreTranslateProvider extends AbstractHttpTranslationProvider {
         ?LoggerInterface $logger = null,
         ?HttpClient $httpClient = null,
         private readonly bool $allowInsecureHttp = false,
+        private readonly ?int $maxBatchSize = null,
     ) {
+        if ($maxBatchSize !== null && $maxBatchSize < 1) {
+            throw new TranslationException('LibreTranslate: maxBatchSize muss mindestens 1 sein');
+        }
+
         parent::__construct(rtrim($baseUrl ?: self::DEFAULT_BASE_URL, '/'), $logger, false, $httpClient);
     }
 
@@ -84,11 +101,50 @@ class LibreTranslateProvider extends AbstractHttpTranslationProvider {
      * Prüft vor jeder Anfrage, denn die Adresse lässt sich nachträglich setzen (setBaseUrl()).
      */
     protected function send(string $method, string $path, array $options = []): ResponseInterface {
+        self::assertNotBlocked($this->getBaseUrl());
         if (!$this->allowInsecureHttp && self::isInsecureRemoteUrl($this->getBaseUrl())) {
             throw new TranslationException('LibreTranslate-Adresse ohne TLS: Texte und API-Key gingen unverschlüsselt an einen fremden Host — https verwenden');
         }
 
         return parent::send($method, $path, $options);
+    }
+
+    /**
+     * Auch eine Weiterleitung führt nicht zu einer gesperrten Adresse. Gilt für den eigenen Client;
+     * ein übergebener bringt seine Weiterleitungsregeln selbst mit.
+     */
+    protected function buildClientConfig(): array {
+        $config = parent::buildClientConfig();
+        if (is_array($config['allow_redirects'])) {
+            $config['allow_redirects']['on_redirect'] = static function (RequestInterface $request, ResponseInterface $response, UriInterface $target): void {
+                self::assertNotBlocked((string) $target);
+            };
+        }
+
+        return $config;
+    }
+
+    /**
+     * Weist Link-Local- und Metadatenadressen ab. Der Name wird nicht aufgelöst: Darf ein Nutzer die
+     * Adresse eintragen, prüft der Host das Ziel.
+     */
+    private static function assertNotBlocked(string $url): void {
+        $host = self::host($url);
+        // cURL liest auch 2852039166 oder 0xa9fea9fe als IPv4-Adresse, die Prüfung täte es nicht
+        $obscured = !IPHelper::isValidIP($host) && preg_match('/^(?:0x[0-9a-f]*|\d+)(?:\.(?:0x[0-9a-f]*|\d+))*$/', $host) === 1;
+        $blocked = in_array($host, self::BLOCKED_HOSTS, true)
+            || array_filter(self::BLOCKED_NETWORKS, static fn (string $network): bool => IPHelper::isInRange($host, $network)) !== [];
+
+        if ($obscured || $blocked) {
+            throw new TranslationException(sprintf('LibreTranslate-Adresse abgelehnt: "%s" ist %s', $host, $obscured ? 'keine gültige IP-Adresse' : 'eine Link-Local- oder Metadatenadresse'));
+        }
+    }
+
+    /** Host ohne Klammern, IPv6-Zone und abschließenden Punkt, in Kleinschreibung. */
+    private static function host(string $url): string {
+        $host = strtolower(rawurldecode((string) parse_url($url, PHP_URL_HOST)));
+
+        return trim(explode('%', $host)[0], '[].');
     }
 
     /**
@@ -101,7 +157,7 @@ class LibreTranslateProvider extends AbstractHttpTranslationProvider {
             return false;
         }
 
-        $host = strtolower(trim((string) parse_url($url, PHP_URL_HOST), '[].'));
+        $host = self::host($url);
         if (IPHelper::isValidIP($host)) {
             return IPHelper::isPublicIP($host);
         }
@@ -145,6 +201,17 @@ class LibreTranslateProvider extends AbstractHttpTranslationProvider {
         $matcher = new GlossaryMatcher($options->glossaryEntries());
         $html = $options->format === TextFormat::Html;
 
+        // Eine Zeichengrenze (`--char-limit`) prüft LibreTranslate je Text, nicht je Anfrage
+        $batches = self::batches($texts, $this->maxBatchSize ?? PHP_INT_MAX, PHP_INT_MAX, static fn (string $text): int => 0);
+
+        return self::translateBatches($batches, fn (array $batch): array => $this->translateChunk($batch, $targetLang, $sourceLang, $matcher, $html));
+    }
+
+    /**
+     * @param list<string> $texts
+     * @return list<TranslationResult>
+     */
+    private function translateChunk(array $texts, string $targetLang, ?string $sourceLang, GlossaryMatcher $matcher, bool $html): array {
         $maskedTexts = [];
         $prefixes = [];
         $translations = [];

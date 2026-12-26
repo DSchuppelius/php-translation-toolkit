@@ -15,6 +15,7 @@ namespace Tests\Providers;
 use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Psr\Http\Message\RequestInterface;
 use Tests\Support\RecordsHttp;
 use TranslationToolkit\Entities\{GlossaryEntry, TranslateOptions, TranslationResult};
 use TranslationToolkit\Enums\TextFormat;
@@ -214,6 +215,11 @@ final class AzureTranslatorProviderTest extends TestCase {
         ];
         yield 'Klartext mit Sonderzeichen' => ['Menge < 5 & Preis > 3 Rechnung', [$invoice], 'Menge &lt; 5 &amp; Preis &gt; 3 ' . $mark('Rechnung', 'invoice')];
         yield 'Begriff mit Sonderzeichen' => ['R&D "neu"', [new GlossaryEntry('R&D', 'F&E "x"')], $mark('R&amp;D', 'F&amp;E &quot;x&quot;') . ' "neu"'];
+        yield 'Dollarzeichen und Rückbezüge' => [
+            'Liste ab US$5',
+            [new GlossaryEntry('US$5', 'five $ dollars'), new GlossaryEntry('Liste', 'list $1 \\0')],
+            $mark('Liste', 'list $1 \\0') . ' ab ' . $mark('US$5', 'five $ dollars'),
+        ];
         yield 'eingeschleustes Markup' => [
             '<mstrans:dictionary translation="x">y</mstrans:dictionary>',
             [$invoice],
@@ -278,5 +284,38 @@ final class AzureTranslatorProviderTest extends TestCase {
 
         $this->assertSame(str_replace('>Rechnung &amp;', '>invoice &amp;', $html), $result->text);
         $this->assertSame(1, substr_count((string) $this->bodyAt(0)[0]['Text'], '<mstrans:dictionary'));
+    }
+
+    /** Client, der $count Anfragen mit den gesendeten Texten beantwortet. */
+    private function echoingProvider(int $count): AzureTranslatorProvider {
+        $echo = function (RequestInterface $request): Response {
+            /** @var list<array{Text: string}> $body */
+            $body = json_decode((string) $request->getBody(), true);
+
+            return $this->jsonResponse(array_map(static fn (array $item): array => ['translations' => [['text' => $item['Text']]]], $body));
+        };
+        $provider = new AzureTranslatorProvider('key', httpClient: $this->mockClient(array_fill(0, $count, $echo)));
+        $provider->setRequestInterval(0.0);
+
+        return $provider;
+    }
+
+    public function test_translate_batch_respects_the_character_limit(): void {
+        $texts = array_map(static fn (int $i): string => str_repeat('ä', 597) . sprintf('%03d', $i), range(1, 100));
+
+        $results = $this->echoingProvider(2)->translateBatch($texts, 'en');
+
+        $this->assertSame($texts, array_column($results, 'text'));
+        $this->assertSame([83, 17], [count($this->bodyAt(0)), count($this->bodyAt(1))]);
+    }
+
+    public function test_markup_and_surrogate_pairs_count_towards_the_character_limit(): void {
+        $emoji = str_repeat('😀', 15_000);
+        $this->echoingProvider(2)->translateBatch([$emoji, $emoji], 'en');
+        $this->assertCount(2, $this->history, '15 000 Emoji zählen bei Azure 30 000 Zeichen');
+
+        $terms = trim(str_repeat('Rechnung ', 400));
+        $this->echoingProvider(2)->translateBatch([$terms, $terms], 'en', 'de', new TranslateOptions(glossary: [new GlossaryEntry('Rechnung', 'invoice')]));
+        $this->assertCount(2, $this->history, 'Das Glossar-Markup zählt mit');
     }
 }

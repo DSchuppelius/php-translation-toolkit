@@ -13,12 +13,13 @@ declare(strict_types=1);
 namespace TranslationToolkit\Providers;
 
 use APIToolkit\API\Authentication\ApiKeyAuthentication;
+use APIToolkit\Exceptions\ApiException;
 use CommonToolkit\Helper\Data\StringHelper;
 use GuzzleHttp\Client as HttpClient;
 use Psr\Log\LoggerInterface;
 use TranslationToolkit\Entities\{GlossaryEntry, TranslateOptions, TranslationResult};
 use TranslationToolkit\Enums\TextFormat;
-use TranslationToolkit\Exceptions\TranslationException;
+use TranslationToolkit\Exceptions\{QuotaExceededException, TranslationException};
 use TranslationToolkit\Helper\GlossaryMatcher;
 
 /**
@@ -40,6 +41,12 @@ class AzureTranslatorProvider extends AbstractHttpTranslationProvider {
 
     /** Maximale Textanzahl pro /translate-Request laut Azure-API */
     private const MAX_BATCH_SIZE = 100;
+
+    /** Maximale Zeichenzahl pro /translate-Request über alle Texte, Markup eingeschlossen */
+    private const MAX_REQUEST_CHARACTERS = 50_000;
+
+    /** Fehlercode für ein verbrauchtes Freikontingent (HTTP 403) */
+    private const ERROR_FREE_QUOTA_EXCEEDED = '403001';
 
     /**
      * Leerraum, der in HTML verloren ginge: am Rand und um Umbrüche und Tabulatoren. Er reist als
@@ -120,24 +127,26 @@ class AzureTranslatorProvider extends AbstractHttpTranslationProvider {
         $html = $options->format === TextFormat::Html;
         $path = $this->translatePath($targetLang, $sourceLang, $html || $entries !== []);
 
-        $results = [];
-        foreach (array_chunk($texts, self::MAX_BATCH_SIZE) as $chunk) {
+        $items = array_map(
+            static fn (string $text): array => ['source' => $text, 'sent' => match (true) {
+                $entries === [] => $text,
+                $html => $matcher->replaceInHtml($text, self::dictionaryTag(...)),
+                default => self::plainTextToHtml($text, $matcher),
+            }],
+            $texts
+        );
+        $batches = self::batches($items, self::MAX_BATCH_SIZE, self::MAX_REQUEST_CHARACTERS, static fn (array $item): int => self::billedLength($item['sent']));
 
-            $body = array_map(
-                static fn (string $text): array => ['Text' => match (true) {
-                    $entries === [] => $text,
-                    $html => $matcher->replaceInHtml($text, self::dictionaryTag(...)),
-                    default => self::plainTextToHtml($text, $matcher),
-                }],
-                $chunk
-            );
-
-            $data = $this->decodeJsonResponse($this->send('POST', $path, ['json' => $body]));
-            if (count($data) !== count($chunk)) {
+        return self::translateBatches($batches, function (array $batch) use ($path, $targetLang, $entries, $html): array {
+            $data = $this->decodeJsonResponse($this->send('POST', $path, [
+                'json' => array_map(static fn (array $item): array => ['Text' => $item['sent']], $batch),
+            ]));
+            if (count($data) !== count($batch)) {
                 throw new TranslationException('Unerwartete Azure-Antwort: Anzahl der Übersetzungen passt nicht zur Anfrage');
             }
 
-            foreach ($chunk as $i => $text) {
+            $results = [];
+            foreach ($batch as $i => ['source' => $text]) {
                 $element = $data[$i] ?? null;
                 if (!is_array($element)) {
                     throw new TranslationException('Unerwartete Azure-Antwort: leeres Ergebnis-Element');
@@ -161,9 +170,14 @@ class AzureTranslatorProvider extends AbstractHttpTranslationProvider {
                     deterministicTerminology: $entries !== [],
                 );
             }
-        }
 
-        return $results;
+            return $results;
+        });
+    }
+
+    /** Länge nach der Zählweise von Azure: Zeichen außerhalb der BMP (Emoji, seltene Schriftzeichen) zählen doppelt. */
+    private static function billedLength(string $text): int {
+        return intdiv(strlen(mb_convert_encoding($text, 'UTF-16LE', 'UTF-8')), 2);
     }
 
     /**
@@ -245,6 +259,14 @@ class AzureTranslatorProvider extends AbstractHttpTranslationProvider {
         return str_contains($source, '  ') && !str_contains($source, self::NO_BREAK_SPACE)
             ? str_replace(self::NO_BREAK_SPACE, ' ', $text)
             : $text;
+    }
+
+    protected function translateApiException(ApiException $e): TranslationException {
+        if (in_array(self::ERROR_FREE_QUOTA_EXCEEDED, $e->getErrorCodes(), true)) {
+            return new QuotaExceededException(sprintf('Azure-Translator-Freikontingent erschöpft (HTTP %d)', $e->getCode()), $e->getCode(), $e);
+        }
+
+        return parent::translateApiException($e);
     }
 
     private function assertAvailable(): void {

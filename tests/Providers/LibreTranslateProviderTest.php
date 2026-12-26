@@ -12,6 +12,8 @@ declare(strict_types=1);
 
 namespace Tests\Providers;
 
+use APIToolkit\API\Transport\RedirectGuard;
+use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -359,5 +361,105 @@ final class LibreTranslateProviderTest extends TestCase {
         $this->expectException(TranslationException::class);
         $this->expectExceptionMessage('UTF-8');
         $this->translateEchoed("Rechnung \xFF", [new GlossaryEntry('Rechnung', 'invoice')]);
+    }
+
+    public function test_batches_follow_the_limit_of_the_instance(): void {
+        $client = $this->mockClient([
+            $this->jsonResponse(['translatedText' => ['a', 'b']]),
+            $this->jsonResponse(['translatedText' => ['c', 'd']]),
+            new Response(500),
+        ]);
+        $provider = new LibreTranslateProvider('https://lt.example.test', httpClient: $client, maxBatchSize: 2);
+        $provider->setRequestInterval(0.0);
+
+        try {
+            $provider->translateBatch(['A', 'B', 'C', 'D', 'E'], 'en');
+            $this->fail('Erwartet: TranslationException');
+        } catch (TranslationException $e) {
+            $this->assertSame(['A', 'B', 'C', 'D'], array_column($e->getPartialResults(), 'sourceText'));
+            $this->assertSame(['a', 'b', 'c', 'd'], array_column($e->getPartialResults(), 'text'));
+        }
+        $this->assertSame([['A', 'B'], ['C', 'D'], ['E']], [$this->bodyAt(0)['q'], $this->bodyAt(1)['q'], $this->bodyAt(2)['q']]);
+    }
+
+    public function test_the_batch_limit_must_be_positive(): void {
+        $this->expectException(TranslationException::class);
+        new LibreTranslateProvider(maxBatchSize: 0);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function blockedUrls(): iterable {
+        yield 'Metadatendienst' => ['http://169.254.169.254'];
+        yield 'Metadatendienst mit TLS' => ['https://169.254.169.254:443/'];
+        yield 'Link-Local IPv4' => ['http://169.254.0.7:5000'];
+        yield 'Link-Local IPv6' => ['http://[fe80::1]:5000'];
+        yield 'Link-Local IPv6 mit Zone' => ['http://[FEBF::1%25eth0]:5000'];
+        yield 'IPv4 in IPv6' => ['http://[::ffff:169.254.169.254]'];
+        yield 'IPv4 in IPv6, hexadezimal' => ['http://[::ffff:a9fe:a9fe]'];
+        yield 'NAT64' => ['https://[64:ff9b::a9fe:a9fe]'];
+        yield 'Metadatendienst über IPv6' => ['http://[fd00:ec2::254]'];
+        yield 'als Zahl' => ['http://2852039166'];
+        yield 'hexadezimal' => ['http://0xa9fea9fe'];
+        yield 'oktal' => ['http://0251.0376.0251.0376'];
+        yield 'verkürzt' => ['http://169.254.43518'];
+        yield 'prozentkodiert' => ['http://%31%36%39.254.169.254'];
+        yield 'abschließender Punkt' => ['http://169.254.169.254./'];
+        yield 'Name des Metadatendienstes' => ['http://Metadata.Google.Internal'];
+    }
+
+    #[DataProvider('blockedUrls')]
+    public function test_link_local_and_metadata_addresses_are_refused(string $url): void {
+        $client = $this->mockClient([$this->jsonResponse(['translatedText' => ['Hallo']])]);
+        $provider = new LibreTranslateProvider($url, 'secret', httpClient: $client, allowInsecureHttp: true);
+
+        try {
+            $provider->translate('Hello', 'de');
+            $this->fail('Erwartet: TranslationException');
+        } catch (TranslationException $e) {
+            $this->assertStringContainsString('abgelehnt', $e->getMessage());
+        }
+        $this->assertCount(0, $this->history);
+    }
+
+    /** Provider mit eigenem Client des api-toolkit, nur die Verbindung ist ersetzt. */
+    private function providerWithOwnClient(MockHandler $handler): LibreTranslateProvider {
+        return new class($handler) extends LibreTranslateProvider {
+            public function __construct(private readonly MockHandler $connection) {
+                parent::__construct('http://libretranslate:5000', 'secret');
+            }
+
+            protected function buildClientConfig(): array {
+                return ['handler' => RedirectGuard::stack($this->connection)] + parent::buildClientConfig();
+            }
+        };
+    }
+
+    public function test_a_redirect_does_not_lead_to_a_metadata_address(): void {
+        $handler = new MockHandler([new Response(302, ['Location' => 'http://169.254.169.254/latest/meta-data/']), $this->jsonResponse([])]);
+
+        try {
+            $this->providerWithOwnClient($handler)->preflight();
+            $this->fail('Erwartet: TranslationException');
+        } catch (TranslationException $e) {
+            $this->assertStringContainsString('Metadatenadresse', $e->getMessage());
+        }
+        $this->assertCount(1, $handler, 'Die zweite Anfrage darf nicht hinausgehen');
+    }
+
+    public function test_texts_and_key_are_not_resent_to_another_host(): void {
+        $handler = new MockHandler([new Response(307, ['Location' => 'http://fremd.internal/translate']), $this->jsonResponse(['translatedText' => ['x']])]);
+
+        try {
+            $this->providerWithOwnClient($handler)->translate('Hello', 'de');
+            $this->fail('Erwartet: TranslationException');
+        } catch (TranslationException) {
+            $this->assertCount(1, $handler, 'Text und Schlüssel bleiben beim eingetragenen Host');
+        }
+    }
+
+    public function test_a_redirect_within_the_instance_is_followed(): void {
+        $handler = new MockHandler([new Response(308, ['Location' => '/v1/translate']), $this->jsonResponse(['translatedText' => ['Hallo']])]);
+
+        $this->assertSame('Hallo', $this->providerWithOwnClient($handler)->translate('Hello', 'de')->text);
     }
 }
