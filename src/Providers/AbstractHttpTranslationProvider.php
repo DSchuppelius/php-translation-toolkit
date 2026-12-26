@@ -14,12 +14,14 @@ namespace TranslationToolkit\Providers;
 
 use APIToolkit\Contracts\Abstracts\API\ClientAbstract;
 use APIToolkit\Exceptions\ApiException;
+use Closure;
 use CommonToolkit\Helper\Data\JsonHelper;
 use InvalidArgumentException;
 use Psr\Http\Message\ResponseInterface;
 use Throwable;
 use TranslationToolkit\Contracts\Interfaces\TranslationProviderInterface;
-use TranslationToolkit\Exceptions\TranslationException;
+use TranslationToolkit\Entities\TranslationResult;
+use TranslationToolkit\Exceptions\{TranslationException, UnsupportedLanguageException};
 
 /**
  * HTTP-Fundament der Übersetzungs-Provider: Requests laufen über den
@@ -28,6 +30,12 @@ use TranslationToolkit\Exceptions\TranslationException;
  * des Ports übersetzt.
  */
 abstract class AbstractHttpTranslationProvider extends ClientAbstract implements TranslationProviderInterface {
+    /**
+     * Quelltexte (`text`, `Text`, `q`) und Glossareinträge (`entries`) sind Inhalte der Nutzer.
+     * Das api-toolkit protokolliert sonst jede Anfrage auf Debug-Stufe im Klartext.
+     */
+    protected const SENSITIVE_PARAMS = [...parent::SENSITIVE_PARAMS, 'text', 'q', 'entries'];
+
     /** Anzeigename für Fehlermeldungen (z.B. "DeepL"). */
     abstract protected function providerLabel(): string;
 
@@ -54,6 +62,59 @@ abstract class AbstractHttpTranslationProvider extends ClientAbstract implements
     }
 
     /**
+     * Teilt Texte so auf, dass jeder Stapel die Grenzen des Anbieters für Anzahl und Größe einhält.
+     * Ein einzelner Text über der Größengrenze geht allein hinaus: Zerteilt würde er anders
+     * übersetzt, abweisen muss ihn der Anbieter.
+     *
+     * @template T
+     * @param list<T> $items
+     * @param Closure(T): int $size
+     * @return list<non-empty-list<T>>
+     */
+    protected static function batches(array $items, int $maxCount, int $maxSize, Closure $size): array {
+        $batches = [];
+        $batch = [];
+        $batchSize = 0;
+        foreach ($items as $item) {
+            $itemSize = $size($item);
+            if ($batch !== [] && (count($batch) >= $maxCount || $batchSize + $itemSize > $maxSize)) {
+                $batches[] = $batch;
+                $batch = [];
+                $batchSize = 0;
+            }
+            $batch[] = $item;
+            $batchSize += $itemSize;
+        }
+        if ($batch !== []) {
+            $batches[] = $batch;
+        }
+
+        return $batches;
+    }
+
+    /**
+     * Übersetzt Stapel für Stapel. Die gelungenen sind abgerechnet, deshalb trägt der Fehler eines
+     * späteren ihre Ergebnisse weiter.
+     *
+     * @template T
+     * @param list<T> $batches
+     * @param Closure(T): list<TranslationResult> $translate
+     * @return list<TranslationResult>
+     */
+    protected static function translateBatches(array $batches, Closure $translate): array {
+        $results = [];
+        foreach ($batches as $batch) {
+            try {
+                array_push($results, ...$translate($batch));
+            } catch (TranslationException $e) {
+                throw $e->withPartialResults($results);
+            }
+        }
+
+        return $results;
+    }
+
+    /**
      * HTTP-Fehler -> Port-Exception; Provider können Sonderfälle ergänzen
      * (z.B. DeepL-Kontingent 456).
      */
@@ -77,7 +138,7 @@ abstract class AbstractHttpTranslationProvider extends ClientAbstract implements
      */
     protected function assertSupportedTargetLanguage(string $targetLang, array $supported): void {
         if (!in_array(strtolower($targetLang), $supported, true)) {
-            throw new TranslationException(sprintf(
+            throw new UnsupportedLanguageException(sprintf(
                 'Zielsprache "%s" wird von %s nicht unterstützt (verfügbar: %s)',
                 $targetLang,
                 $this->providerLabel(),

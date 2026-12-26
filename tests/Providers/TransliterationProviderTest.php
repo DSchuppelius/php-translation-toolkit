@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Tests\Providers;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use TranslationToolkit\Providers\TransliterationProvider;
 
@@ -19,9 +20,6 @@ final class TransliterationProviderTest extends TestCase {
     private TransliterationProvider $provider;
 
     protected function setUp(): void {
-        if (!class_exists(\Transliterator::class)) {
-            self::markTestSkipped('Die PHP-Erweiterung intl fehlt.');
-        }
         $this->provider = new TransliterationProvider;
     }
 
@@ -59,5 +57,24 @@ final class TransliterationProviderTest extends TestCase {
     public function test_is_available_and_has_no_glossary(): void {
         self::assertTrue($this->provider->isAvailable(), 'Ohne API ist der Provider immer einsatzbereit');
         self::assertFalse($this->provider->supportsGlossary(), 'Eine Umschrift kennt keine Terminologie');
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function mixedTexts(): iterable {
+        yield 'Umlaute neben Kyrillisch' => ['Müller & Söhne (Мюллер)', 'Müller & Söhne (Muller)'];
+        yield 'zerlegter Umlaut' => ["Mu\u{0308}ller Мюллер", "Mu\u{0308}ller Muller"];
+        yield 'Zeichen zwischen lateinischen Wörtern' => ['Größe – 5 € für カザマ。', 'Größe – 5 € für kazama.'];
+        yield 'Dehnungsstrich gehört zum Wort' => ['Café コーヒー', 'Café kohi'];
+        yield 'Kyrillisch zwischen Latein' => ['Straße Вода Straße', 'Straße Voda Straße'];
+    }
+
+    #[DataProvider('mixedTexts')]
+    public function test_latin_parts_of_a_mixed_text_stay_untouched(string $text, string $expected): void {
+        self::assertSame($expected, $this->provider->translate($text, 'de')->text);
+    }
+
+    public function test_the_result_is_marked_as_transliteration(): void {
+        self::assertTrue($this->provider->translate('Вода', 'de')->transliterated);
+        self::assertTrue($this->provider->translate('Wasser', 'en')->transliterated, 'Auch unveränderter Text ist nicht übersetzt');
     }
 }

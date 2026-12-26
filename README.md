@@ -18,14 +18,14 @@ Entwurfsgrundlage: [ADR-0010](../ckonverter-architecture/adr/0010-translation-se
 | `Contracts\Interfaces\TranslationUsageListenerInterface` | Port für die Nutzungserfassung (Berechnungsgrundlage, auch Cache-Hits) |
 | `Contracts\Interfaces\GlossaryIdStoreInterface` | Port für die Persistenz einer Provider-Glossar-ID (DeepL v3) |
 | `Entities\TranslateOptions` | Format, Förmlichkeit, Glossarbegriffe je Aufruf |
-| `Entities\TranslationResult` | Ergebnis inkl. `charCount`, `fromCache`, `deterministicTerminology` |
+| `Entities\TranslationResult` | Ergebnis inkl. `charCount`, `fromCache`, `deterministicTerminology`, `transliterated`, `fallback` |
 | `Providers\DeepLProvider` | DeepL REST v2 + natives v3-Glossar; Free-Keys (`…:fx`) → api-free.deepl.com |
 | `Providers\AzureTranslatorProvider` | Azure Translator v3.0 + Dynamic-Dictionary-Markup je Request |
 | `Providers\LibreTranslateProvider` | Selbst gehostet, Glossar über Token-Maskierung |
 | `Caches\ArrayTranslationCache` | In-Memory-Cache für Tests/Kurzläufer |
 | `Stores\InMemoryGlossaryIdStore` | Glossar-ID für die Prozesslaufzeit (Tests/Kurzläufer) |
-| `Providers\TransliterationProvider` | Umschrift ohne externen Dienst (deterministisch, offline) — als Notnagel in der Fallback-Kette oder für Tests |
-| `Providers\CompositeProvider` | Fallback-Kette: erster verfügbarer Provider übersetzt, bei Fehlern der nächste |
+| `Providers\TransliterationProvider` | Umschrift ohne externen Dienst (deterministisch, offline) — als Notnagel in der Fallback-Kette oder für Tests; lateinische Textteile bleiben unverändert |
+| `Providers\CompositeProvider` | Fallback-Kette: erster verfügbarer Provider übersetzt, fällt er aus, der nächste |
 | `TranslationRegistry` | Statische Injektion für Umgebungen ohne Konstruktor-DI (analog `LoggerRegistry`) |
 
 ## Verwendung
@@ -60,7 +60,7 @@ if (TranslationRegistry::isAvailable() && TranslationService::needsTranslation($
 use TranslationToolkit\Entities\TranslateOptions;
 use TranslationToolkit\Providers\{CompositeProvider, DeepLProvider, LibreTranslateProvider};
 
-// Viele Texte: Cache-Treffer einzeln, Misses gebündelt (DeepL 50/Azure 100 je Request)
+// Viele Texte: Cache-Treffer einzeln, Misses gebündelt, gleiche Texte nur einmal
 $results = $service->translateMany($verwendungszwecke, 'de', 'ru');
 
 // Host-Defaults (z.B. Mandanten-Glossar) greifen, wenn der Aufrufer nichts übergibt
@@ -70,11 +70,51 @@ $service = new TranslationService($provider, defaultOptions: new TranslateOption
 $provider = new CompositeProvider(new LibreTranslateProvider($url), new DeepLProvider($key));
 ```
 
+Die Provider teilen einen Stapel nach den Grenzen der Anbieter: DeepL nach 50 Texten
+und der Anfragegröße (128 KiB), Azure nach 100 Texten und 50 000 Zeichen samt
+Glossar-Markup. LibreTranslate hat ab Werk keine Grenze; läuft die Instanz mit
+`--batch-limit`, nennt `maxBatchSize` den Wert. Ein einzelner Text über der Grenze
+wird nicht zerteilt, ihn weist der Anbieter ab. Scheitert ein späterer Teilstapel,
+sind die gelungenen schon im Cache und dem Usage-Listener gemeldet;
+`TranslationException::getPartialResults()` führt sie auf.
+
+Was die Fallback-Kette tut, richtet sich nach dem Fehler:
+
+| Fehler | Verhalten |
+| --- | --- |
+| vorübergehend (Transport, 408, 429, 5xx, verbrauchtes Kontingent) | nächster Provider, sein Ergebnis trägt `fallback` |
+| Anfrage abgewiesen (übrige 4xx, Sprache nicht unterstützt) | nächster Übersetzer; eine Umschrift ersetzt das nicht |
+| Zugang abgelehnt (401, 403) | Die Kette endet mit dem Fehler, denn ein falscher Schlüssel heilt nicht von selbst |
+
+Ergebnisse mit `fallback` oder `transliterated` (nur umgeschrieben, nicht übersetzt)
+legt der `TranslationService` nicht in den Cache. Beim nächsten Aufruf ist wieder der
+vorgesehene Provider an der Reihe.
+
+DeepL nimmt auch regionale Zielsprachen (`en-gb`, `en-us`, `pt-br`, `pt-pt`,
+`zh-hans`, `zh-hant`, …). Das Glossar gilt für die Grundsprache und damit für alle
+ihre Varianten.
+
+### LibreTranslate: erlaubte Adressen
+
 LibreTranslate über unverschlüsseltes `http` ist nur zu localhost und ins eigene
 Netz erlaubt (private IP-Adressen, Namen ohne Punkt, Endungen wie `.internal`
 oder `.lan`); jede andere Adresse braucht `https`, sonst wirft der Provider eine
 `TranslationException`, bevor etwas gesendet wird. Zeigt ein öffentlich klingender
 Name auf eine interne Adresse, erlaubt `allowInsecureHttp: true` die Ausnahme.
+
+Link-Local- und Metadatenadressen (169.254.0.0/16, fe80::/10) sind immer gesperrt,
+auch mit `https`, in Zahlenschreibweise und, beim eigenen Client des Providers, als
+Ziel einer Weiterleitung. **Das ersetzt keine Zielprüfung:** Der Provider löst Namen nicht auf und lässt das eigene
+Netz zu. Dürfen Nutzer die Adresse selbst eintragen, prüft die Anwendung das Ziel
+und bindet die Verbindung an die geprüfte Adresse. Ein selbst übergebener
+Guzzle-Client braucht außerdem den Weiterleitungsschutz des api-toolkit, sonst
+gehen Text und Schlüssel bei einer Weiterleitung an einen fremden Host mit:
+
+```php
+new Client(['handler' => APIToolkit\API\Transport\RedirectGuard::stack()]);
+```
+
+### Glossar bei DeepL
 
 Der DeepL-Glossar-Sync läuft nur bei geänderten Einträgen (Fingerprint im
 `GlossaryIdStoreInterface` — persistente Stores vermeiden so auch über
@@ -105,10 +145,9 @@ $result = $service->translate('The invoice date is due', 'de', 'en', new Transla
 $result->deterministicTerminology;   // true, wenn die Begriffe erzwungen wurden
 ```
 
-`deterministicTerminology` beschreibt **diesen** Aufruf und ist bei Cache-Treffern
-immer `false` — dort wird nicht übersetzt, und der Cache hält nur den Text. Da
-Glossar *und* Quellsprache im Schlüssel stecken, stammt ein Treffer aber
-garantiert aus einem Lauf mit identischen Vorgaben.
+Ein Cache-Treffer trägt `deterministicTerminology` und die erkannte Quellsprache des
+Laufs, der die Übersetzung erzeugt hat. Glossar *und* Quellsprache stecken im
+Schlüssel, der Treffer stammt also aus einem Lauf mit identischen Vorgaben.
 
 Wie ein Provider Terminologie erzwingt, unterscheidet sich — das Ergebnis führt
 mit `deterministicTerminology` die **tatsächliche** Wirkung je Aufruf:
@@ -138,6 +177,11 @@ new DeepLProvider(
     glossaryName: 'meine-app-mandant-42',
 );
 ```
+
+## Protokoll
+
+Das api-toolkit protokolliert Anfragen auf Debug-Stufe. Schlüssel, Quelltexte und
+Glossareinträge stehen dort als `[redacted]`.
 
 ## Qualitätssicherung
 

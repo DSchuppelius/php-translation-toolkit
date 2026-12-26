@@ -64,6 +64,28 @@ jobs:
     - name: Run test suite
       run: composer run-script test
 
+  # Das Lock steht auf Guzzle 8. Anwendungen, die ein anderes Paket auf Guzzle 7
+  # haelt (workDiary), bekommen dieselbe Zusage: die Testsuite laeuft auch dort.
+  guzzle-7:
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    name: Tests mit Guzzle 7
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - name: Set up PHP
+      uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+      with:
+        php-version: '8.5'
+
+    - name: Install dependencies with Guzzle 7
+      run: composer update guzzlehttp/guzzle guzzlehttp/psr7 guzzlehttp/promises --with "guzzlehttp/guzzle:^7.10" --with-all-dependencies --prefer-dist --no-progress --no-interaction
+
+    - name: Run test suite
+      run: composer run-script test
+
   # Geheimnis-Suche: gitleaks prueft die Commits, die ein Push bzw. Pull Request
   # neu bringt. Die eigenen define()-Regeln stehen in .gitleaks.toml. Ohne
   # Vergleichsstand (neuer Zweig, force-push) laeuft die ganze Historie.

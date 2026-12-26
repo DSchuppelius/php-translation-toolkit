@@ -18,7 +18,8 @@ use TranslationToolkit\Entities\TranslationResult;
  * Port für die Nutzungserfassung (Berechnungsgrundlage).
  *
  * Wird nach jeder Übersetzung aufgerufen — auch bei Cache-Hits
- * ($result->fromCache), damit Cache-Ersparnis ausweisbar bleibt.
+ * ($result->fromCache), damit Cache-Ersparnis ausweisbar bleibt, und für
+ * gelungene Teilstapel eines Laufs, der danach scheitert.
  */
 interface TranslationUsageListenerInterface {
     public function onTranslation(TranslationResult $result): void;
