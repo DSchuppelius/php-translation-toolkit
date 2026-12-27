@@ -183,6 +183,15 @@ new DeepLProvider(
 Das api-toolkit protokolliert Anfragen auf Debug-Stufe. Schlüssel, Quelltexte und
 Glossareinträge stehen dort als `[redacted]`.
 
+Fehlerantworten eines Anbieters stehen seit 0.8.1 nicht mehr im Log, weil sie den
+gesendeten Text wiedergeben können (LibreTranslate bei HTTP 500). Geblieben sind Status,
+Antwort-Header und ein Fehlercode aus Ziffern (Azure). Die ganze Antwort liest der
+Aufrufer an der Ursache der `TranslationException`:
+
+```php
+$answer = $exception->getPrevious() instanceof ApiException ? $exception->getPrevious()->getContent() : null;
+```
+
 ## Qualitätssicherung
 
 ```bash
