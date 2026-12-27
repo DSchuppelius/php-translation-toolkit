@@ -36,6 +36,9 @@ abstract class AbstractHttpTranslationProvider extends ClientAbstract implements
      */
     protected const SENSITIVE_PARAMS = [...parent::SENSITIVE_PARAMS, 'text', 'q', 'entries'];
 
+    /** Steht im Log anstelle der Fehlerantwort. */
+    private const ANSWER_WITHHELD = '[nicht protokolliert, kann Text der Nutzer enthalten]';
+
     /** Anzeigename für Fehlermeldungen (z.B. "DeepL"). */
     abstract protected function providerLabel(): string;
 
@@ -58,6 +61,21 @@ abstract class AbstractHttpTranslationProvider extends ClientAbstract implements
             throw $this->translateApiException($e);
         } catch (Throwable $e) {
             throw new TranslationException(sprintf('%s-Anfrage fehlgeschlagen: %s', $this->providerLabel(), $e->getMessage()), 0, $e);
+        }
+    }
+
+    /**
+     * Fehlerantworten können den gesendeten Text wiedergeben: LibreTranslate hängt an „Cannot translate
+     * text“ die Meldung der Übersetzungsbibliothek an. Ins Log kommt deshalb nur ein Fehlercode aus
+     * Ziffern (Azure); die ganze Antwort liest der Aufrufer über ApiException::getContent().
+     */
+    protected function handleErrorResponse(ResponseInterface $response): never {
+        try {
+            parent::handleErrorResponse($response);
+        } catch (ApiException $e) {
+            $codes = array_filter($e->getErrorCodes(), is_numeric(...));
+
+            throw $e->withholdContentFromLog(self::ANSWER_WITHHELD . ($codes === [] ? '' : ' Fehlercode ' . implode(', ', $codes)));
         }
     }
 
